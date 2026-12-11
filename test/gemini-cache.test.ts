@@ -33,11 +33,12 @@ test('cacheGeminiPayload splits google-interactions views into immutable leading
   cacheGeminiPayload(turn1);
   cacheGeminiPayload(turn2);
 
-  // 20 lines + `<chat>\n` = 21 newlines -> floor(21 / 8) = 2 immutable prefix steps + 1 tail step.
-  assert.equal(turn1.input.length, Math.floor(21 / GEMINI_BLOCK_LINES) + 1);
-  const sharedCount = Math.floor(21 / GEMINI_BLOCK_LINES);
-  assert.ok(sharedCount >= 2);
-  assert.deepEqual(turn2.input.slice(0, sharedCount), turn1.input.slice(0, sharedCount),
+  // 20 lines + `<chat>\n` = 21 newlines -> floor(21 / 8) = 2 immutable prefix chunks (each user_input + model_output) + 1 tail step.
+  const sharedBlocks = Math.floor(21 / GEMINI_BLOCK_LINES);
+  assert.ok(sharedBlocks >= 2);
+  assert.equal(turn1.input.length, sharedBlocks * 2 + 1);
+  assert.equal(turn1.input[1]?.type, 'model_output');
+  assert.deepEqual(turn2.input.slice(0, sharedBlocks * 2), turn1.input.slice(0, sharedBlocks * 2),
     'immutable prefix steps must stay byte-for-byte identical across turns even when lines append and previous exchange rotates');
   assert.equal(turn2.input.at(-1)?.type, 'user_input');
 
@@ -56,8 +57,9 @@ test('cacheGeminiPayload splits google-generative-ai contents and preserves suba
   cachePayloadFor('google-generative-ai', req1);
   cachePayloadFor('google-vertex', req2);
 
-  const sharedCount = Math.floor(19 / GEMINI_BLOCK_LINES);
-  assert.deepEqual(req2.contents.slice(0, sharedCount), req1.contents.slice(0, sharedCount));
+  const sharedBlocks = Math.floor(19 / GEMINI_BLOCK_LINES);
+  assert.equal(req1.contents[1]?.role, 'model');
+  assert.deepEqual(req2.contents.slice(0, sharedBlocks * 2), req1.contents.slice(0, sharedBlocks * 2));
   const lastParts = req1.contents.at(-1)!.parts;
   assert.equal(lastParts.length, 2);
   assert.ok(lastParts[0].text.endsWith('\n</chat>'));

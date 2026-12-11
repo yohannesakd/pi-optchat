@@ -19,12 +19,17 @@ export function splitView(text: string, lines = 4) {
 /** Gemini APIs that use implicit prefix caching and benefit from immutable view steps. */
 const GEMINI_APIS = new Set(['google-interactions', 'google-generative-ai', 'google-vertex']);
 export const isGeminiApi = (api: string | undefined) => api !== undefined && GEMINI_APIS.has(api);
-/** Lines per immutable view step on Gemini: keeps step count small (~10-40 steps on a 128 KB view) while bounding the uncached tail. */
+/** Lines per immutable view step on Gemini: keeps turn overhead tiny (~11 tokens/block) while bounding the uncached tail. */
 export const GEMINI_BLOCK_LINES = 8;
+/** Minimal non-empty model separator between immutable view chunks. Measured live on google/gemini-4-neon (both
+ * google-generative-ai and google-interactions): consecutive user turns or empty-string model turns yield 0% implicit cache
+ * hits when the view tail mutates, whereas a single-space model separator commits prefix checkpoints (~77-95% cache reads). */
+const GEMINI_CHUNK_ACK = ' ';
 
 /** Gemini (`google-interactions` and `google-generative-ai` / `google-vertex`): splits a complete `<chat>...</chat>` view
- * into immutable leading user steps of `lines` lines followed by the mutable tail and the turn's input. Without this, appending
- * lines to `<chat>` or rotating the previous exchange mutates step 0 in place and invalidates Gemini's implicit prefix cache. */
+ * into alternating immutable user chunks of `lines` lines and minimal model separators, followed by the mutable tail and the
+ * turn's input. Without this, appending lines to `<chat>` or rotating the previous exchange mutates turn 0 and invalidates
+ * Gemini's implicit prefix cache. */
 export function cacheGeminiPayload(payload: unknown, lines = GEMINI_BLOCK_LINES): unknown {
   if (!record(payload)) return payload;
   if (Array.isArray(payload.input)) {
@@ -42,10 +47,11 @@ export function cacheGeminiPayload(payload: unknown, lines = GEMINI_BLOCK_LINES)
         return payload;
       }
       const headParts = step.content.slice(0, at), tailParts = step.content.slice(at + 1);
-      const steps = pieces.slice(0, -1).map((piece, j) => ({
-        type: 'user_input',
-        content: [...(j === 0 ? headParts : []), { type: 'text', text: piece }],
-      }));
+      const steps: Array<{ type: string; content: unknown[]; [key: string]: unknown }> = [];
+      for (let j = 0; j < pieces.length - 1; j++) {
+        steps.push({ type: 'user_input', content: [...(j === 0 ? headParts : []), { type: 'text', text: pieces[j] }] });
+        steps.push({ type: 'model_output', content: [{ type: 'text', text: GEMINI_CHUNK_ACK }] });
+      }
       steps.push({ ...step, type: 'user_input', content: [{ type: 'text', text: pieces.at(-1)! }, ...after, ...tailParts] });
       payload.input.splice(s, 1, ...steps);
       return payload;
@@ -67,10 +73,11 @@ export function cacheGeminiPayload(payload: unknown, lines = GEMINI_BLOCK_LINES)
         return payload;
       }
       const headParts = entry.parts.slice(0, at), tailParts = entry.parts.slice(at + 1);
-      const entries = pieces.slice(0, -1).map((piece, j) => ({
-        role: 'user',
-        parts: [...(j === 0 ? headParts : []), { text: piece }],
-      }));
+      const entries: Array<{ role: string; parts: unknown[]; [key: string]: unknown }> = [];
+      for (let j = 0; j < pieces.length - 1; j++) {
+        entries.push({ role: 'user', parts: [...(j === 0 ? headParts : []), { text: pieces[j] }] });
+        entries.push({ role: 'model', parts: [{ text: GEMINI_CHUNK_ACK }] });
+      }
       entries.push({ ...entry, role: 'user', parts: [{ text: pieces.at(-1)! }, ...after, ...tailParts] });
       payload.contents.splice(c, 1, ...entries);
       return payload;
