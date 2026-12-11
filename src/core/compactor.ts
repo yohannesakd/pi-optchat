@@ -1,6 +1,6 @@
 import type { Api, AssistantMessage, Message, Model, Models, SimpleStreamOptions } from '@earendil-works/pi-ai';
 import { COMPACT, compaction, IMPORT_GUIDANCE, tooLong } from './prompts.ts';
-import { bytes, cut, NODE, Refused, type Compressor } from './memory.ts';
+import { bytes, cut, isView, NODE, Refused, VIEW_OPEN, type Compressor } from './memory.ts';
 import { cachePayloadFor, GEMINI_BLOCK_LINES, isGeminiApi, splitView } from './cache.ts';
 import { ref } from './images.ts';
 
@@ -89,8 +89,11 @@ export function createCompressor({ model: resolve, retryable, onUsage = () => {}
       ...images.flatMap(({ name, image }) => [{ type: 'text' as const, text: `\n${ref(name)}` }, image])] });
     let messages: Message[] = [task()];
     const gemini = isGeminiApi(model.api);
-    const view = splitView(input.context, gemini ? GEMINI_BLOCK_LINES : 4);
-    const prefix = (model.api === 'anthropic-messages' || gemini) && view.length > 1 ? `${model.provider}/${model.id}/${thinking ?? 'off'}\n${view.slice(0, -1).join('')}` : undefined;
+    const prefix = gemini && isView(input.context)
+      ? `${model.provider}/${model.id}/${thinking ?? 'off'}\n${VIEW_OPEN}${splitView(input.context.slice(VIEW_OPEN.length), GEMINI_BLOCK_LINES).slice(0, -1).join('')}`
+      : model.api === 'anthropic-messages'
+        ? (() => { const view = splitView(input.context, 4); return view.length > 1 ? `${model.provider}/${model.id}/${thinking ?? 'off'}\n${view.slice(0, -1).join('')}` : undefined; })()
+        : undefined;
     const tries: string[] = [];
     const ask = async () => {
       const warmed = prefix ? await gate(prefix, signal) : () => {};
@@ -99,7 +102,7 @@ export function createCompressor({ model: resolve, retryable, onUsage = () => {}
           // A shared session id is the OpenAI prompt-cache key; SSE because over a websocket Codex would chain unrelated parallel calls on one cached connection.
           sessionId: 'optchat-compactor', transport: 'sse',
           reasoning: thinking, signal, cacheRetention: 'short',
-          onPayload: payload => cachePayloadFor(model.api, payload, { end: false }),
+          onPayload: payload => cachePayloadFor(model.api, payload, { end: false, system: true }),
           onResponse: response => onHeaders?.(response.headers),
         });
         // The cache entry is usable once the model starts answering.

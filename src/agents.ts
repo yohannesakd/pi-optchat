@@ -379,7 +379,7 @@ export class Children {
           // Set by launch for a sibling's first request; a stop or an interrupt aborts the request, which ends the wait.
           const live = this.running.get(id), primed = live?.primed;
           if (live && primed) { live.primed = undefined; await abortable(primed, ctx.signal); }
-          return cachePayloadFor(ctx.model?.api, event.payload);
+          return cachePayloadFor(ctx.model?.api, event.payload, { system: true });
         });
         pi.on('after_provider_response', event => { if (this.options.limits) noteLimits(this.options.limits, event.headers); });
       }],

@@ -71,7 +71,7 @@ further along than it was, and never narrate the process of summarizing
 a fact OptChat must know. If told the line is too long, shorten it. Non-ASCII
 characters cost 2-4 bytes.
 
-Summarize ONLY <input> — never re-summarize earlier turns from <chat>. Target 300-420 bytes (hard ceiling 512 bytes) on your first reply; compress tightly so no retry is needed.`;
+Summarize ONLY <input> — never repeat earlier turns from <chat>. Paths, code symbols, and numbers average 9-11 bytes per word, so keep your first reply to at most 45-55 words (35-45 words when code/path-heavy) in tight telegraphic clauses with no filler prose, fitting comfortably under 512 bytes on the first try. If told the line is too long, cut aggressively (at least 30%) so the retry fits in one shot.`;
 
 /** Labels the line naming running agents, last in every main-agent request while any run (Pi: src/transcript.ts); never stored. */
 export const AT_WORK = '[OptChat status] Agents at work now: ';

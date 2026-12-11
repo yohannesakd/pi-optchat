@@ -1,4 +1,4 @@
-import { isView } from './memory.ts';
+import { isView, VIEW_OPEN } from './memory.ts';
 import { AT_WORK } from './prompts.ts';
 
 export function record(value: unknown): value is Record<string, unknown> {
@@ -26,10 +26,10 @@ export const GEMINI_BLOCK_LINES = 8;
  * hits when the view tail mutates, whereas a single-space model separator commits prefix checkpoints (~77-95% cache reads). */
 const GEMINI_CHUNK_ACK = ' ';
 
-/** Gemini (`google-interactions` and `google-generative-ai` / `google-vertex`): splits a complete `<chat>...</chat>` view
- * into alternating immutable user chunks of `lines` lines and minimal model separators, followed by the mutable tail and the
- * turn's input. Without this, appending lines to `<chat>` or rotating the previous exchange mutates turn 0 and invalidates
- * Gemini's implicit prefix cache. */
+/** Gemini (`google-interactions` and `google-generative-ai` / `google-vertex`): emits a permanent `<chat>\n` + minimal model
+ * anchor before splitting the view body into alternating immutable user chunks of `lines` lines and minimal model separators,
+ * followed by the mutable tail and the turn's input. Without the leading anchor, early turns (< `lines` lines) mutate turn 0
+ * with no preceding user->model checkpoint, invalidating the cached system prompt and tools on Gemini's implicit prefix cache. */
 export function cacheGeminiPayload(payload: unknown, lines = GEMINI_BLOCK_LINES): unknown {
   if (!record(payload)) return payload;
   if (Array.isArray(payload.input)) {
@@ -40,16 +40,15 @@ export function cacheGeminiPayload(payload: unknown, lines = GEMINI_BLOCK_LINES)
       if (at < 0) continue;
       const text: string = step.content[at].text, close = text.indexOf('\n</chat>');
       if (close < 0) return payload; // Already split or incomplete view: leave idempotent.
-      const end = close + '\n</chat>'.length, pieces = splitView(text.slice(0, end), lines);
+      const end = close + '\n</chat>'.length, pieces = splitView(text.slice(VIEW_OPEN.length, end), lines);
       const after = end < text.length ? [{ type: 'text', text: text.slice(end) }] : [];
-      if (pieces.length === 1) {
-        if (after.length) step.content.splice(at, 1, { type: 'text', text: pieces[0] }, ...after);
-        return payload;
-      }
       const headParts = step.content.slice(0, at), tailParts = step.content.slice(at + 1);
-      const steps: Array<{ type: string; content: unknown[]; [key: string]: unknown }> = [];
+      const steps: Array<{ type: string; content: unknown[]; [key: string]: unknown }> = [
+        { type: 'user_input', content: [...headParts, { type: 'text', text: VIEW_OPEN }] },
+        { type: 'model_output', content: [{ type: 'text', text: GEMINI_CHUNK_ACK }] },
+      ];
       for (let j = 0; j < pieces.length - 1; j++) {
-        steps.push({ type: 'user_input', content: [...(j === 0 ? headParts : []), { type: 'text', text: pieces[j] }] });
+        steps.push({ type: 'user_input', content: [{ type: 'text', text: pieces[j] }] });
         steps.push({ type: 'model_output', content: [{ type: 'text', text: GEMINI_CHUNK_ACK }] });
       }
       steps.push({ ...step, type: 'user_input', content: [{ type: 'text', text: pieces.at(-1)! }, ...after, ...tailParts] });
@@ -66,16 +65,15 @@ export function cacheGeminiPayload(payload: unknown, lines = GEMINI_BLOCK_LINES)
       if (at < 0) continue;
       const text: string = entry.parts[at].text, close = text.indexOf('\n</chat>');
       if (close < 0) return payload;
-      const end = close + '\n</chat>'.length, pieces = splitView(text.slice(0, end), lines);
+      const end = close + '\n</chat>'.length, pieces = splitView(text.slice(VIEW_OPEN.length, end), lines);
       const after = end < text.length ? [{ text: text.slice(end) }] : [];
-      if (pieces.length === 1) {
-        if (after.length) entry.parts.splice(at, 1, { text: pieces[0] }, ...after);
-        return payload;
-      }
       const headParts = entry.parts.slice(0, at), tailParts = entry.parts.slice(at + 1);
-      const entries: Array<{ role: string; parts: unknown[]; [key: string]: unknown }> = [];
+      const entries: Array<{ role: string; parts: unknown[]; [key: string]: unknown }> = [
+        { role: 'user', parts: [...headParts, { text: VIEW_OPEN }] },
+        { role: 'model', parts: [{ text: GEMINI_CHUNK_ACK }] },
+      ];
       for (let j = 0; j < pieces.length - 1; j++) {
-        entries.push({ role: 'user', parts: [...(j === 0 ? headParts : []), { text: pieces[j] }] });
+        entries.push({ role: 'user', parts: [{ text: pieces[j] }] });
         entries.push({ role: 'model', parts: [{ text: GEMINI_CHUNK_ACK }] });
       }
       entries.push({ ...entry, role: 'user', parts: [{ text: pieces.at(-1)! }, ...after, ...tailParts] });

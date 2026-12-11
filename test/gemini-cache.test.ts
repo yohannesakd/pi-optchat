@@ -12,6 +12,45 @@ function makeView(lines: number) {
   return `<chat>\n${body.join('\n')}\n</chat>`;
 }
 
+test('cacheGeminiPayload emits a stable leading <chat> anchor from Turn 1 across empty, short, and multi-chunk views', () => {
+  const turn1 = {
+    model: 'gemini-4-hydrogen',
+    contents: [{ role: 'user', parts: [{ text: '<chat>\n</chat>' }, { text: '\n\nPrompt 1' }] }],
+  };
+  const turn2 = {
+    model: 'gemini-4-hydrogen',
+    contents: [{ role: 'user', parts: [{ text: makeView(4) }, { text: '\n\nPrompt 2' }] }],
+  };
+  const turn3 = {
+    model: 'gemini-4-hydrogen',
+    contents: [{ role: 'user', parts: [{ text: makeView(10) }, { text: '\n\nPrompt 3' }] }],
+  };
+  const turn4 = {
+    model: 'gemini-4-hydrogen',
+    contents: [{ role: 'user', parts: [{ text: makeView(18) }, { text: '\n\nPrompt 4' }] }],
+  };
+
+  for (const req of [turn1, turn2, turn3, turn4]) cacheGeminiPayload(req);
+
+  assert.equal(turn1.contents.length, 3);
+  assert.deepEqual(turn1.contents.slice(0, 2), [
+    { role: 'user', parts: [{ text: '<chat>\n' }] },
+    { role: 'model', parts: [{ text: ' ' }] },
+  ]);
+  // Turns 1, 2 (< 8 lines), 3 (10 lines), and 4 (18 lines) all share the exact leading anchor so systemInstruction+tools stay cached.
+  assert.deepEqual(turn2.contents.slice(0, 2), turn1.contents.slice(0, 2));
+  assert.deepEqual(turn3.contents.slice(0, 2), turn1.contents.slice(0, 2));
+  assert.deepEqual(turn4.contents.slice(0, 4), turn3.contents.slice(0, 4));
+  assert.equal(turn1.contents.at(-1)!.parts[0].text, '</chat>');
+
+  // Idempotent on empty, short, and multi-chunk payloads.
+  for (const req of [turn1, turn2, turn3]) {
+    const snap = structuredClone(req);
+    cacheGeminiPayload(req);
+    assert.deepEqual(req, snap);
+  }
+});
+
 test('cacheGeminiPayload splits google-interactions views into immutable leading user_input steps across turns', () => {
   const turn1 = {
     model: 'gemini-4-neon',
@@ -33,12 +72,12 @@ test('cacheGeminiPayload splits google-interactions views into immutable leading
   cacheGeminiPayload(turn1);
   cacheGeminiPayload(turn2);
 
-  // 20 lines + `<chat>\n` = 21 newlines -> floor(21 / 8) = 2 immutable prefix chunks (each user_input + model_output) + 1 tail step.
-  const sharedBlocks = Math.floor(21 / GEMINI_BLOCK_LINES);
-  assert.ok(sharedBlocks >= 2);
-  assert.equal(turn1.input.length, sharedBlocks * 2 + 1);
+  // Leading `<chat>\n` anchor (1 pair) + floor(20 / 8) = 2 immutable body chunks (2 pairs) + 1 tail step = 7 steps.
+  const sharedPairs = 1 + Math.floor(20 / GEMINI_BLOCK_LINES);
+  assert.ok(sharedPairs >= 3);
+  assert.equal(turn1.input.length, sharedPairs * 2 + 1);
   assert.equal(turn1.input[1]?.type, 'model_output');
-  assert.deepEqual(turn2.input.slice(0, sharedBlocks * 2), turn1.input.slice(0, sharedBlocks * 2),
+  assert.deepEqual(turn2.input.slice(0, sharedPairs * 2), turn1.input.slice(0, sharedPairs * 2),
     'immutable prefix steps must stay byte-for-byte identical across turns even when lines append and previous exchange rotates');
   assert.equal(turn2.input.at(-1)?.type, 'user_input');
 
@@ -57,9 +96,9 @@ test('cacheGeminiPayload splits google-generative-ai contents and preserves suba
   cachePayloadFor('google-generative-ai', req1);
   cachePayloadFor('google-vertex', req2);
 
-  const sharedBlocks = Math.floor(19 / GEMINI_BLOCK_LINES);
+  const sharedPairs = 1 + Math.floor(18 / GEMINI_BLOCK_LINES);
   assert.equal(req1.contents[1]?.role, 'model');
-  assert.deepEqual(req2.contents.slice(0, sharedBlocks * 2), req1.contents.slice(0, sharedBlocks * 2));
+  assert.deepEqual(req2.contents.slice(0, sharedPairs * 2), req1.contents.slice(0, sharedPairs * 2));
   const lastParts = req1.contents.at(-1)!.parts;
   assert.equal(lastParts.length, 2);
   assert.ok(lastParts[0].text.endsWith('\n</chat>'));

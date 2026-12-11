@@ -49,7 +49,7 @@ export const flat = (s: string) => s.replace(/[\r\n]+/g, ' ');
 export const cut = (s: string) => decoder.decode(encoder.encode(s).subarray(0, NODE)).replace(/\uFFFD+$/, '');
 const lineBytes = (s: string) => bytes(flat(s));
 const notice = (omitted: number) => `\n[${omitted} characters omitted; head and tail retained]\n`;
-const VIEW_OPEN = '<chat>\n';
+export const VIEW_OPEN = '<chat>\n';
 const VIEW_FRAME_BYTES = bytes(`${VIEW_OPEN}</chat>`);
 export const isView = (text: string) => text.startsWith(VIEW_OPEN);
 export function cap(text: string, limit = CAP) {
