@@ -5,7 +5,7 @@ import {
 } from '@earendil-works/pi-durable';
 import type { TSchema } from 'typebox';
 import {
-  allowSearch, boundedMessage, cachePayload, CHILD, childInput, completedExchange, CONTINUITY, isImage, logMessage, memoryTools, refreshBudget, refreshedRun,
+  allowSearch, boundedMessage, cacheGeminiPayload, cachePayload, CHILD, childInput, completedExchange, CONTINUITY, isGeminiApi, isImage, logMessage, memoryTools, refreshBudget, refreshedRun,
   refreshPoint, SEARCH_DOC, searchTool, textContent, TURN_REFRESHED, VIEW_DOC, withView, type Memory,
 } from '../core/index.ts';
 import { dropZoomRefs, fitsBound, imageNames, keep, keptImages, offload, restore, type Message } from './images.ts';
@@ -242,7 +242,8 @@ export function optchat({ memory, conversation: id = ROOT_CONVERSATION_ID, promp
    * read from the cache (pi-ai's own marks miss it), and on the system prompt when `cacheSystem` asks. A request without a view
    * keeps pi-ai's marks. */
   const beforeProviderRequest: GenerationHooks['beforeProviderRequest'] = ({ model, payload }, api) =>
-    model.api === 'anthropic-messages' ? { payload: cachePayload(payload, { system: sharedPrompts.get(api) ?? !!cacheSystem }) } : undefined;
+    model.api === 'anthropic-messages' ? { payload: cachePayload(payload, { system: sharedPrompts.get(api) ?? !!cacheSystem }) }
+      : isGeminiApi(model.api) ? { payload: cacheGeminiPayload(payload) } : undefined;
 
   const Remember = defineTask<Record<string, never>, { phase: 'remember' }, null>({
     name: 'optchat.remember', version: 1,

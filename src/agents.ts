@@ -15,7 +15,7 @@ import { expandSkills } from './skills.ts';
 import { noteLimits, noteRefusal } from './limits.ts';
 import type { Memory } from './memory.ts';
 import type { ModelChoice } from './profiles.ts';
-import { cachePayload } from './core/cache.ts';
+import { cachePayloadFor, isGeminiApi } from './core/cache.ts';
 import { childInput, TASK_HEADER } from './core/messages.ts';
 import { alive, runMessages, runsElsewhere, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
 import { UsageLedger } from './usage.ts';
@@ -280,9 +280,10 @@ export class Children {
     const launched = await this.track(this.launchBatch({ tasks: runs, cwd, depth, parentId, connected, signal, cancelled }));
     // Grouped, the last child of this spawn to finish delivers every report; otherwise each reports on its own.
     const batch = groupReports && !connected ? { ids: launched.map(c => c.info.id), reports: new Map<string, string>() } : undefined;
-    // Siblings on one model and directory send the same system prompt, tools and view. Anthropic can't read a cache entry
+    // Siblings on one model and directory send the same system prompt, tools and view. Anthropic and Gemini can't read a cache entry
     // still being written, so their first requests wait until the first sibling starts answering and read its entry instead.
-    const [first] = launched, answered = launched.length > 1 && first.session.model?.api === 'anthropic-messages' ? answering(first.session) : undefined;
+    const [first] = launched, firstApi = first?.session.model?.api;
+    const answered = launched.length > 1 && (firstApi === 'anthropic-messages' || isGeminiApi(firstApi)) ? answering(first.session) : undefined;
     for (const live of launched) {
       live.batch = batch;
       const work = this.execute(live, childInput({ view, task: live.info.task })).catch(error => this.warn(`Subagent completion failed: ${String(error)}`))
@@ -378,7 +379,7 @@ export class Children {
           // Set by launch for a sibling's first request; a stop or an interrupt aborts the request, which ends the wait.
           const live = this.running.get(id), primed = live?.primed;
           if (live && primed) { live.primed = undefined; await abortable(primed, ctx.signal); }
-          return ctx.model?.api === 'anthropic-messages' ? cachePayload(event.payload) : event.payload;
+          return cachePayloadFor(ctx.model?.api, event.payload);
         });
         pi.on('after_provider_response', event => { if (this.options.limits) noteLimits(this.options.limits, event.headers); });
       }],

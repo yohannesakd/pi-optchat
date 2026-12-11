@@ -345,7 +345,9 @@ export class Memory {
     const images = part.l === 0 && !this.copiesMemory(part.i) ? await namedImages(this.store, input) : [];
     const short = bytes(source) <= NODE;
     let text = source;
-    if (!short || images.length) try {
+    const zoomReuse = part.l === 0 && !short && !images.length ? this.zoomSummary(part.i, call) : undefined;
+    if (zoomReuse !== undefined) text = zoomReuse;
+    else if (!short || images.length) try {
       text = (await this.compress({ context: this.compactionView(part), source: input, part, images,
         historical: this.root.slice(start(part), end(part)).some(entry => !!entry.origin),
         ...(call !== undefined ? { call: { i: call, text: cap(`tool: ${this.text(call)}`, 4000) } } : {}) }, this.controller.signal)).trim();
@@ -364,6 +366,44 @@ export class Memory {
     if (!part.l) { this.unbuilt.delete(part.i); this.chat.built(part.i); this.compaction.built(part.i); }
     if (!this.retryAt.size) this.lastError = undefined;
     if (this.fit()) this.save();
+  }
+  /** Reuse an existing summary node for a logged zoom result instead of re-summarizing already-remembered content. */
+  private zoomSummary(i: number, call?: number): string | undefined {
+    if (this.root[i].kind !== 'echo') return undefined;
+    const raw = this.text(i);
+    if (!raw.startsWith('zoom: ')) return undefined;
+    const body = raw.slice('zoom: '.length);
+    let callN: number | undefined;
+    if (call !== undefined) {
+      const callText = this.text(call);
+      if (callText.startsWith('zoom ')) {
+        try {
+          const parsed: unknown = JSON.parse(callText.slice('zoom '.length));
+          if (object(parsed) && typeof parsed.n === 'number') callN = parsed.n;
+        } catch { /* fall back to body format */ }
+      }
+    }
+    // zoom(id, n) with n >= 2 returns exactly two sibling summary lines for id+n.
+    const split = body.split('\n');
+    if (split.length === 2 && callN !== 1) {
+      const a = /^(\d+)\+(\d+)\|/.exec(split[0]), b = /^(\d+)\+(\d+)\|/.exec(split[1]);
+      if (a && b) {
+        const id1 = Number(a[1]), half = Number(a[2]), id2 = Number(b[1]), n2 = Number(b[2]), n = half * 2, l = Math.log2(n);
+        if (half >= 1 && n2 === half && id2 === id1 + half && Number.isInteger(l) && id1 % n === 0 && id1 + n <= i) {
+          const existing = this.summary({ l, i: id1 / n });
+          if (existing !== undefined) return cut(`${head(this.root[i])}: zoom(${id1}+${n}) -> ${flat(existing)}`);
+        }
+      }
+    }
+    // zoom(id, 1) returns one message (possibly paged), whose leaf summary already exists in memory.tree.
+    const single = /^(\d+)\+1\|/.exec(body);
+    if (!single) return undefined;
+    const id = Number(single[1]);
+    if (!Number.isSafeInteger(id) || id >= i) return undefined;
+    const existing = this.summary({ l: 0, i: id });
+    if (existing === undefined) return undefined;
+    const page = /\n\[showing characters (\d+-\d+ of \d+)(?:; next page: offset \d+)?\](?:\n\[note: [^\]]+\])?$/.exec(body);
+    return cut(`${head(this.root[i])}: zoom(${id}+1${page ? `, chars ${page[1]}` : ''}) -> ${flat(existing)}`);
   }
   /** The tool call a result answers: a run of calls is followed by their results in the same order. A result that doesn't
    * start with the call's tool name (an `Agent error`, an odd import) has none. */

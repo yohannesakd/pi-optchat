@@ -5,15 +5,85 @@ export function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The view in blocks of 4 lines counted from its start (recipe §3.3), byte for byte. While the view only grows at its end,
+/** The view in blocks of `lines` lines counted from its start (recipe §3.3), byte for byte. While the view only grows at its end,
  * every block but the last is the same in the next call. */
-export function splitView(text: string) {
+export function splitView(text: string, lines = 4) {
   const pieces: string[] = [];
   let offset = 0;
   for (let count = 0, at = text.indexOf('\n'); at >= 0; at = text.indexOf('\n', at + 1))
-    if (++count % 4 === 0) { pieces.push(text.slice(offset, at + 1)); offset = at + 1; }
+    if (++count % lines === 0) { pieces.push(text.slice(offset, at + 1)); offset = at + 1; }
   pieces.push(text.slice(offset));
   return pieces;
+}
+
+/** Gemini APIs that use implicit prefix caching and benefit from immutable view steps. */
+const GEMINI_APIS = new Set(['google-interactions', 'google-generative-ai', 'google-vertex']);
+export const isGeminiApi = (api: string | undefined) => api !== undefined && GEMINI_APIS.has(api);
+/** Lines per immutable view step on Gemini: keeps step count small (~10-40 steps on a 128 KB view) while bounding the uncached tail. */
+export const GEMINI_BLOCK_LINES = 8;
+
+/** Gemini (`google-interactions` and `google-generative-ai` / `google-vertex`): splits a complete `<chat>...</chat>` view
+ * into immutable leading user steps of `lines` lines followed by the mutable tail and the turn's input. Without this, appending
+ * lines to `<chat>` or rotating the previous exchange mutates step 0 in place and invalidates Gemini's implicit prefix cache. */
+export function cacheGeminiPayload(payload: unknown, lines = GEMINI_BLOCK_LINES): unknown {
+  if (!record(payload)) return payload;
+  if (Array.isArray(payload.input)) {
+    for (let s = 0; s < payload.input.length; s++) {
+      const step = payload.input[s];
+      if (!record(step) || step.type !== 'user_input' || !Array.isArray(step.content)) continue;
+      const at = step.content.findIndex((block: unknown) => record(block) && block.type === 'text' && typeof block.text === 'string' && isView(block.text));
+      if (at < 0) continue;
+      const text: string = step.content[at].text, close = text.indexOf('\n</chat>');
+      if (close < 0) return payload; // Already split or incomplete view: leave idempotent.
+      const end = close + '\n</chat>'.length, pieces = splitView(text.slice(0, end), lines);
+      const after = end < text.length ? [{ type: 'text', text: text.slice(end) }] : [];
+      if (pieces.length === 1) {
+        if (after.length) step.content.splice(at, 1, { type: 'text', text: pieces[0] }, ...after);
+        return payload;
+      }
+      const headParts = step.content.slice(0, at), tailParts = step.content.slice(at + 1);
+      const steps = pieces.slice(0, -1).map((piece, j) => ({
+        type: 'user_input',
+        content: [...(j === 0 ? headParts : []), { type: 'text', text: piece }],
+      }));
+      steps.push({ ...step, type: 'user_input', content: [{ type: 'text', text: pieces.at(-1)! }, ...after, ...tailParts] });
+      payload.input.splice(s, 1, ...steps);
+      return payload;
+    }
+    return payload;
+  }
+  if (Array.isArray(payload.contents)) {
+    for (let c = 0; c < payload.contents.length; c++) {
+      const entry = payload.contents[c];
+      if (!record(entry) || entry.role !== 'user' || !Array.isArray(entry.parts)) continue;
+      const at = entry.parts.findIndex((part: unknown) => record(part) && typeof part.text === 'string' && isView(part.text));
+      if (at < 0) continue;
+      const text: string = entry.parts[at].text, close = text.indexOf('\n</chat>');
+      if (close < 0) return payload;
+      const end = close + '\n</chat>'.length, pieces = splitView(text.slice(0, end), lines);
+      const after = end < text.length ? [{ text: text.slice(end) }] : [];
+      if (pieces.length === 1) {
+        if (after.length) entry.parts.splice(at, 1, { text: pieces[0] }, ...after);
+        return payload;
+      }
+      const headParts = entry.parts.slice(0, at), tailParts = entry.parts.slice(at + 1);
+      const entries = pieces.slice(0, -1).map((piece, j) => ({
+        role: 'user',
+        parts: [...(j === 0 ? headParts : []), { text: piece }],
+      }));
+      entries.push({ ...entry, role: 'user', parts: [{ text: pieces.at(-1)! }, ...after, ...tailParts] });
+      payload.contents.splice(c, 1, ...entries);
+      return payload;
+    }
+  }
+  return payload;
+}
+
+/** Dispatches provider-specific view caching for Anthropic and Gemini APIs; other APIs pass through unchanged. */
+export function cachePayloadFor(api: string | undefined, payload: unknown, options?: CacheOptions): unknown {
+  if (api === 'anthropic-messages') return cachePayload(payload, options);
+  if (isGeminiApi(api)) return cacheGeminiPayload(payload);
+  return payload;
 }
 
 /** How many blocks before the view's last whole one each mark sits. Anthropic looks back only 20 blocks from a mark for an

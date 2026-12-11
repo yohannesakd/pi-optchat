@@ -69,7 +69,9 @@ as "work:", and credit quoted text to its real author. Never make anything look
 further along than it was, and never narrate the process of summarizing
 ("output unseen", "read-only", "unconfirmed") unless that uncertainty is itself
 a fact OptChat must know. If told the line is too long, shorten it. Non-ASCII
-characters cost 2-4 bytes.`;
+characters cost 2-4 bytes.
+
+Summarize ONLY <input> — never re-summarize earlier turns from <chat>. Target 300-420 bytes (hard ceiling 512 bytes) on your first reply; compress tightly so no retry is needed.`;
 
 /** Labels the line naming running agents, last in every main-agent request while any run (Pi: src/transcript.ts); never stored. */
 export const AT_WORK = '[OptChat status] Agents at work now: ';
