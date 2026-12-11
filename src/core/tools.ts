@@ -7,10 +7,16 @@ export const SEARCH_PAGE = 20;
 const SNIPPET = 200;
 
 /** One page of exact substring hits, newest first, each with its id, view line, date and snippet around the first match; at most ~5 KB. */
-export function searchPage(memory: Memory, text: string, before?: number) {
-  const hits = memory.search(text, before), older = before === undefined ? '' : 'older ';
+export function searchPage(memory: Memory, text: string, before?: number, options: { role?: 'all' | 'user'; limit?: number; offset?: number } = {}) {
+  const { role = 'all', limit = SEARCH_PAGE, offset = 0 } = options;
+  const all = memory.search(text, before);
+  const hits = role === 'user' ? all.filter(entry => entry.kind === 'user') : all;
+  const older = before === undefined ? '' : 'older ';
   if (!hits.length) return `No ${older}messages contain "${text}".`;
-  const page = hits.slice(0, SEARCH_PAGE), needle = text.toLowerCase();
+  const startOffset = Math.max(0, offset);
+  const pageLimit = Math.max(1, limit);
+  if (startOffset >= hits.length) return `No more ${older}messages contain "${text}" at offset ${startOffset} (${hits.length} total).`;
+  const page = hits.slice(startOffset, startOffset + pageLimit), needle = text.toLowerCase();
   const lines = page.map(entry => {
     // Cut the original text, whose match may span lines, and flatten only the cut.
     const text = memory.text(entry.i), at = Math.max(0, text.toLowerCase().indexOf(needle) - SNIPPET / 4);
@@ -19,7 +25,7 @@ export function searchPage(memory: Memory, text: string, before?: number) {
     const line = memory.covering(entry.i); // Named only when the hit is inside a summary line.
     return `${entry.i}${line?.l ? ` (in ${partStart(line, memory.arity)}+${memory.arity ** line.l})` : ''} · ${new Date(entry.date).toString().slice(0, 21)} · ${head(entry)}: ${at ? '…' : ''}${snippet}${at + SNIPPET < text.length ? '…' : ''}`;
   });
-  const more = hits.length > page.length ? `\nOlder matches: search again with before: ${page[page.length - 1].i}.` : '';
+  const more = startOffset + page.length < hits.length ? `\nOlder matches: search again with before: ${page[page.length - 1].i}.` : '';
   return `${hits.length} ${older}${hits.length === 1 ? 'message contains' : 'messages contain'} "${text}", newest first:\n${lines.join('\n')}${more}`;
 }
 
@@ -68,10 +74,12 @@ const searchParameters = Type.Object({
   mode: Type.Optional(Type.Union([Type.Literal('ranked'), Type.Literal('exact')])),
 });
 
-export const searchTool = (memory: () => Memory) => ({ name: 'search', label: 'Search memory',
+export const searchTool = (memory: () => Memory, defaultBefore?: () => number | undefined) => ({ name: 'search', label: 'Search memory',
   description: `Ranked hybrid search over original messages (default ${RANKED_SEARCH_DEFAULT_LIMIT} diversified hits with dates and neighbor context; paginate with offset, filter to user statements with role: "user", or restrict older hits with before: id; mode: "exact" does newest-first exact substring match). Use zoom(id, 1) to read a hit whole.`,
   parameters: searchParameters,
   async execute(_id: string, args: Static<typeof searchParameters>, signal?: AbortSignal) {
-    if (args.mode === 'exact') return result(searchPage(memory(), args.text, args.before));
-    return result(await rankedSearchPageAsync(memory(), args.text, { role: args.role, limit: args.limit, offset: args.offset, before: args.before }, signal));
+    const cutoff = defaultBefore?.();
+    const before = args.before === undefined ? cutoff : cutoff === undefined ? args.before : Math.min(args.before, cutoff);
+    if (args.mode === 'exact') return result(searchPage(memory(), args.text, before, { role: args.role, limit: args.limit, offset: args.offset }));
+    return result(await rankedSearchPageAsync(memory(), args.text, { role: args.role, limit: args.limit, offset: args.offset, before }, signal));
   } });

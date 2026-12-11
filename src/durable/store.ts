@@ -17,12 +17,17 @@ export interface SqliteStoreOptions {
  * live one, the pending import's (`target`, NULL when none) and the last one handed out; the planned log is in `optchat_plan`.
  * Images are shared. */
 const TABLES = `CREATE TABLE IF NOT EXISTS optchat_log (g INTEGER NOT NULL, i INTEGER NOT NULL, part INTEGER NOT NULL, meta TEXT, text TEXT NOT NULL, PRIMARY KEY (g, i, part));
-CREATE TABLE IF NOT EXISTS optchat_tree (g INTEGER NOT NULL, l INTEGER NOT NULL, i INTEGER NOT NULL, size INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY (g, l, i));
+CREATE TABLE IF NOT EXISTS optchat_tree (g INTEGER NOT NULL, l INTEGER NOT NULL, i INTEGER NOT NULL, size INTEGER NOT NULL, text TEXT NOT NULL, arity INTEGER, PRIMARY KEY (g, l, i));
 CREATE TABLE IF NOT EXISTS optchat_view (g INTEGER PRIMARY KEY, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS optchat_images (name TEXT PRIMARY KEY, mime TEXT NOT NULL, data BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS optchat_state (id INTEGER PRIMARY KEY CHECK (id = 0), live INTEGER NOT NULL, last INTEGER NOT NULL DEFAULT 0, target INTEGER, mode TEXT, total INTEGER);
 CREATE TABLE IF NOT EXISTS optchat_plan (i INTEGER NOT NULL, part INTEGER NOT NULL, meta TEXT, text TEXT NOT NULL, PRIMARY KEY (i, part));
 INSERT OR IGNORE INTO optchat_state (id, live) VALUES (0, 0);`;
+
+async function ensureTreeArityColumn(db: SqliteExecutor) {
+  const cols = await db.all<{ name: string }>('PRAGMA table_info(optchat_tree)');
+  if (!cols.some(c => c.name === 'arity')) await db.exec('ALTER TABLE optchat_tree ADD COLUMN arity INTEGER');
+}
 
 /** Splits `text` every PART units, never between the two halves of a surrogate pair. */
 function parts(text: string) {
@@ -60,6 +65,7 @@ export class SqliteStore implements Store {
   constructor(private readonly db: SqliteDatabase, private readonly read: Read, private readonly options: SqliteStoreOptions = {}) {}
   async load(): Promise<Saved> {
     await this.db.exec(TABLES);
+    await ensureTreeArityColumn(this.db);
     if (this.options.generation !== undefined) this.#g = this.options.generation;
     else {
       const state = await this.db.get<{ live: number; target: number | null }>('SELECT live, target FROM optchat_state');
@@ -70,9 +76,13 @@ export class SqliteStore implements Store {
       });
     }
     const log = await this.db.all<{ meta: string }>('SELECT meta FROM optchat_log WHERE g = ? AND part = 0 ORDER BY i', this.#g);
-    const tree = await this.db.all<{ l: number; i: number; size: number }>('SELECT l, i, size FROM optchat_tree WHERE g = ?', this.#g);
+    const tree = await this.db.all<{ l: number; i: number; size: number; arity: number | null }>('SELECT l, i, size, arity FROM optchat_tree WHERE g = ?', this.#g);
     const view = await this.db.get<{ json: string }>('SELECT json FROM optchat_view WHERE g = ?', this.#g);
-    return { entries: log.map(row => JSON.parse(row.meta)), tree, view: view?.json };
+    return {
+      entries: log.map(row => JSON.parse(row.meta)),
+      tree: tree.map(({ l, i, size, arity }) => ({ l, i, size, ...(arity != null ? { arity } : {}) })),
+      view: view?.json,
+    };
   }
   text(i: number) { return texts(this.read('SELECT text FROM optchat_log WHERE g = ? AND i = ? ORDER BY part', this.#g, i), `message ${i}`); }
   summary({ l, i }: Part) { return texts(this.read('SELECT text FROM optchat_tree WHERE g = ? AND l = ? AND i = ?', this.#g, l, i), `summary ${l}/${i}`); }
@@ -89,7 +99,7 @@ export class SqliteStore implements Store {
     }
   }
   async appendNode(node: Summary) {
-    await this.db.run('INSERT OR REPLACE INTO optchat_tree (g, l, i, size, text) VALUES (?, ?, ?, ?, ?)', this.#g, node.l, node.i, node.size, JSON.stringify(node.text));
+    await this.db.run('INSERT OR REPLACE INTO optchat_tree (g, l, i, size, text, arity) VALUES (?, ?, ?, ?, ?, ?)', this.#g, node.l, node.i, node.size, JSON.stringify(node.text), node.arity ?? null);
   }
   async saveView(view: string) {
     await this.db.run('INSERT OR REPLACE INTO optchat_view (g, json) VALUES (?, ?)', this.#g, view);
@@ -112,6 +122,7 @@ export interface ImportJob { generation: number; mode: ImportMode; total: number
 export function importTables(db: SqliteDatabase, read: Read) {
   const state = async (tx: SqliteExecutor = db) => {
     await tx.exec(TABLES);
+    await ensureTreeArityColumn(tx);
     const row = await tx.get<{ live: number; target: number | null; mode: ImportMode | null; total: number | null }>('SELECT live, target, mode, total FROM optchat_state');
     const job: ImportJob | undefined = row?.target != null && row.mode && row.total != null ? { generation: row.target, mode: row.mode, total: row.total } : undefined;
     return { live: row?.live ?? 0, job };
@@ -133,8 +144,15 @@ export function importTables(db: SqliteDatabase, read: Read) {
         // Nodes only over the messages copied: a message still being written isn't, and a node past the log would refuse to open.
         // The view keeps its cached prefix; one that covers more than was copied is rebuilt.
         await tx.run('INSERT INTO optchat_log (g, i, part, meta, text) SELECT ?, i, part, meta, text FROM optchat_log WHERE g = ? AND i < ?', generation, live, kept);
-        await tx.run(`INSERT INTO optchat_tree (g, l, i, size, text) SELECT ?, l, i, size, text FROM optchat_tree
-          WHERE g = ? AND ((i + 1) << l) <= (SELECT COUNT(*) FROM optchat_log WHERE g = ? AND part = 0)`, generation, live, generation);
+        const copied = (await tx.get<{ n: number }>('SELECT COUNT(*) AS n FROM optchat_log WHERE g = ? AND part = 0', generation))?.n ?? 0;
+        const nodes = await tx.all<{ l: number; i: number; size: number; text: string; arity: number | null }>('SELECT l, i, size, text, arity FROM optchat_tree WHERE g = ?', live);
+        const inferredArity = nodes.find(n => n.l > 0 && n.arity != null)?.arity ?? 2;
+        for (const n of nodes) {
+          const arity = n.arity ?? (n.l > 0 ? inferredArity : 2);
+          if ((n.i + 1) * (arity ** n.l) <= copied) {
+            await tx.run('INSERT INTO optchat_tree (g, l, i, size, text, arity) VALUES (?, ?, ?, ?, ?, ?)', generation, n.l, n.i, n.size, n.text, n.arity);
+          }
+        }
         await tx.run('INSERT INTO optchat_view (g, json) SELECT ?, json FROM optchat_view WHERE g = ?', generation, live);
       }
       await tx.run('UPDATE optchat_state SET last = ?, target = ?, mode = ?, total = ?', generation, generation, mode, total);

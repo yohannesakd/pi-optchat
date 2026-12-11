@@ -46,13 +46,15 @@ export function estimate(memory: Memory, staged: readonly ImportedEntry[], mode:
     longLeaves++;
     return NODE;
   });
-  for (let l = 1; level.length > 1; l++) {
-    level = Array.from({ length: Math.floor(level.length / 2) }, (_, i) => {
+  const arity = memory.arity;
+  for (let l = 1; level.length >= arity; l++) {
+    level = Array.from({ length: Math.floor(level.length / arity) }, (_, i) => {
       const node = built({ l, i });
       if (node) return node.size;
       summaries++;
-      // A merge sends its halves' lines flattened, and the compactor keeps one within NODE bytes as it is.
-      const source = level[2 * i] + 1 + level[2 * i + 1];
+      // A merge sends its children's lines flattened, and the compactor keeps one within NODE bytes as it is.
+      let source = arity - 1;
+      for (let k = 0; k < arity; k++) source += level[arity * i + k];
       if (source <= NODE) return source;
       merges++;
       return NODE;

@@ -9,7 +9,7 @@ const SOURCES = { claude: 'Claude Code', 'claude-memory': 'Claude Code memory', 
 
 export function exportBrowser(memory: Memory, profile: string, directory = memory.directory) {
   const data = JSON.stringify({
-    profile, sources: SOURCES, budget: memory.budget, size: memory.size, view: memory.view,
+    profile, sources: SOURCES, budget: memory.budget, size: memory.size, arity: memory.arity, view: memory.view,
     root: memory.root.map(({ i, kind, date, origin }) => ({ i, kind, text: memory.text(i), date, ...(origin ? { origin: { source: origin.source, title: origin.title } } : {}) })),
     tree: [...memory.tree.values()].map(({ l, i }) => ({ l, i, text: memory.summary({ l, i }) })),
   }).replace(/</g, '\\u003c');
@@ -62,7 +62,7 @@ mark{background:var(--hl);color:inherit;border-radius:2px;padding:0 1px}
 </style>
 <div class="wrap">
 <header><h1>Memory <small id="profile"></small></h1><p class="lede" id="lede"></p>
-<p class="explain">Recent messages are kept one by one. Older ones are folded into summaries of 2, 4, 8 or more messages, so the whole history fits in what the model reads each turn. Open a summary to see the two halves it was made from, down to the original messages.</p>
+<p class="explain">Recent messages are kept one by one. Older ones are folded into larger summaries, so the whole history fits in what the model reads each turn. Open a summary to see the child parts it was made from, down to the original messages.</p>
 <div class="shape" id="shape"></div><div class="axis"><span id="from"></span><span>Each bar is one block the model sees. Taller bars fold more messages.</span><span>now</span></div></header>
 <nav><button id="tab-view" class="on">What the model sees</button><button id="tab-search">Search</button></nav>
 <main id="view"></main>
@@ -71,9 +71,11 @@ mark{background:var(--hl);color:inherit;border-radius:2px;padding:0 1px}
 <script type="application/json" id="data">__DATA__</script>
 <script>
 const D = JSON.parse(document.getElementById('data').textContent);
+const A = Number.isSafeInteger(D.arity) && D.arity >= 2 ? D.arity : 2;
+const openLabel = A === 2 ? 'Open the two halves' : 'Open the ' + A + ' parts';
 const nodes = new Map(D.tree.map(n => [n.l + ':' + n.i, n]));
 const $ = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
-const first = p => p.i * 2 ** p.l, count = p => 2 ** p.l;
+const first = p => p.i * A ** p.l, count = p => A ** p.l;
 const year = new Date().getFullYear();
 const day = d => d.toLocaleDateString(undefined, Object.assign({ weekday: 'short', day: 'numeric', month: 'short' }, d.getFullYear() !== year ? { year: 'numeric' } : {}));
 const time = d => d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
@@ -134,15 +136,15 @@ function block(p) {
   el.dataset.k = p.l + ':' + p.i;
   el.append($('div', 'meta', when(a, a + count(p) - 1) + ' · ' + count(p).toLocaleString() + ' messages: ' + mix(a, a + count(p))));
   el.append(n ? $('p', 'summary', n.text) : $('p', 'summary pending', 'Not summarized yet.'));
-  const b = $('button', 'link', 'Open the two halves'), kids = $('div', 'children');
+  const b = $('button', 'link', openLabel), kids = $('div', 'children');
   kids.hidden = true; b.onclick = () => open(el); el.append(b, kids);
   return el;
 }
 function open(el, force) {
   const [l, i] = el.dataset.k.split(':').map(Number), kids = el.querySelector(':scope > .children'), b = el.querySelector(':scope > button.link');
-  if (!kids.childElementCount) kids.append(block({ l: l - 1, i: 2 * i }), block({ l: l - 1, i: 2 * i + 1 }));
+  if (!kids.childElementCount) for (let k = 0; k < A; k++) kids.append(block({ l: l - 1, i: A * i + k }));
   kids.hidden = force === undefined ? !kids.hidden : !force;
-  b.textContent = kids.hidden ? 'Open the two halves' : 'Close';
+  b.textContent = kids.hidden ? openLabel : 'Close';
   return kids;
 }
 const view = document.getElementById('view'), search = document.getElementById('search');
@@ -158,10 +160,12 @@ function target(el) { document.querySelectorAll('.target').forEach(x => x.classL
 const holder = m => D.view.find(p => first(p) <= m && m < first(p) + count(p));
 function reveal(m) {
   show('view');
-  const p = holder(m); let el = view.querySelector('[data-k="' + p.l + ':' + p.i + '"]');
-  for (let k = p.l; k > 0; k--) el = open(el, true).querySelector(':scope > [data-k="' + (k - 1) + ':' + Math.floor(m / 2 ** (k - 1)) + '"]');
+  const p = holder(m); if (!p) return;
+  let el = view.querySelector('[data-k="' + p.l + ':' + p.i + '"]');
+  for (let k = p.l; k > 0 && el; k--) el = open(el, true).querySelector(':scope > [data-k="' + (k - 1) + ':' + Math.floor(m / A ** (k - 1)) + '"]');
+  if (!el) return;
   if (el.matches('article')) { const b = el.querySelector(':scope > button.link'); if (b.textContent !== 'Close') b.click(); el = el.querySelector('.children > .msg'); }
-  target(el);
+  if (el) target(el);
 }
 
 document.getElementById('profile').textContent = D.profile;
@@ -202,7 +206,7 @@ function path(m) {
   if (!p.l) { wrap.append(' ', go); return wrap; }
   peek.hidden = true; go.style.marginLeft = '8px';
   for (let k = p.l; k >= 0; k--) {
-    const i = Math.floor(m / 2 ** k), b = $('button', null, k ? (2 ** k).toLocaleString() + ' messages' : 'this message');
+    const i = Math.floor(m / A ** k), b = $('button', null, k ? (A ** k).toLocaleString() + ' messages' : 'this message');
     b.onclick = () => {
       const on = !b.classList.contains('on'); steps.querySelectorAll('button').forEach(x => x.classList.remove('on'));
       b.classList.toggle('on', on); peek.hidden = !on;

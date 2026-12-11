@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAssistantMessageEventStream, type AssistantMessage, type Context, type SimpleStreamOptions } from '@earendil-works/pi-ai';
 import { Memory } from '../src/memory.ts';
+import { exportBrowser } from '../src/browser.ts';
 import { createCompressor, parseQuotaPaceUntil } from '../src/core/compactor.ts';
 import { cachePayload } from '../src/core/cache.ts';
 import { COMPACT, COMPACT_MERGE } from '../src/core/prompts.ts';
@@ -280,4 +281,203 @@ test('cachePayload places view cache marks strictly before unbuilt placeholder b
   assert.ok(!markedBlocks[0].text.includes('(not summarized yet'), 'marked block must not include transient unbuilt placeholders');
   assert.match(markedBlocks[0].text, /6\+1\|user: built 6/, 'mark sits on last fully built 4-line block before unbuilt lines');
   assert.ok(blocks.some(b => b.text.includes('8+1|tool: read foo.ts')), 'built lines after an unbuilt line are still sent to the model');
+});
+
+test('4-ary tree recovers exact arity and ranges when view.json is missing, corrupt, or stale, and exports 4-ary browser data', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oc-k4-recover-'));
+  const pad = 'd'.repeat(160);
+  const memory = new Memory(dir, async (input) => `sum(l${input.part.l},i${input.part.i}) ${pad}`, () => {}, 2400, 8, 10_000, { arity: 4, contextFreeMerges: true });
+  try {
+    for (let i = 0; i < 16; i++) memory.append('user', `msg ${i} ${'x'.repeat(600)}`);
+    await memory.settle(undefined, 'tree');
+    const expectedZ16 = memory.zoom(0, 16);
+    assert.equal(memory.tree.size, 21);
+
+    // Export browser HTML and verify arity=4 and complete holder coverage for all 16 messages
+    const htmlPath = exportBrowser(memory, 'k4-test', dir);
+    const html = readFileSync(htmlPath, 'utf8');
+    const dataMatch = /<script type="application\/json" id="data">([\s\S]*?)<\/script>/.exec(html);
+    assert.ok(dataMatch, 'browser export embeds JSON data');
+    const data = JSON.parse(dataMatch[1]) as { arity: number; view: Array<{ l: number; i: number }>; root: unknown[] };
+    assert.equal(data.arity, 4);
+    for (let m = 0; m < 16; m++) {
+      const holder = data.view.find(p => p.i * (data.arity ** p.l) <= m && m < (p.i + 1) * (data.arity ** p.l));
+      assert.ok(holder, `message ${m} has a valid 4-ary holder in browser view`);
+    }
+    await memory.close();
+
+    // Case 1: missing view.json — reopening even without explicit arity recovers arity=4 from tree logs
+    rmSync(join(dir, 'view.json'));
+    const fromMissing = await Memory.open(dir, async () => 'unexpected', { warn: () => {} });
+    try {
+      assert.equal(fromMissing.arity, 4);
+      assert.equal(fromMissing.tree.size, 21);
+      assert.equal(fromMissing.zoom(0, 16), expectedZ16);
+    } finally {
+      await fromMissing.close();
+    }
+
+    // Case 2: corrupt view.json
+    writeFileSync(join(dir, 'view.json'), '{not-json');
+    const fromCorrupt = await Memory.open(dir, async () => 'unexpected', { warn: () => {}, arity: 4 });
+    try {
+      assert.equal(fromCorrupt.arity, 4);
+      assert.equal(fromCorrupt.tree.size, 21);
+      assert.equal(fromCorrupt.zoom(0, 16), expectedZ16);
+    } finally {
+      await fromCorrupt.close();
+    }
+
+    // Case 3: stale view.json with mismatched arity=2
+    const warnings: string[] = [];
+    writeFileSync(join(dir, 'view.json'), JSON.stringify({ arity: 2, parts: [[0, 0]], merging: false }));
+    const fromStale = await Memory.open(dir, async () => 'unexpected', { warn: w => warnings.push(w) });
+    try {
+      assert.equal(fromStale.arity, 4);
+      assert.equal(fromStale.tree.size, 21);
+      assert.equal(fromStale.zoom(0, 16), expectedZ16);
+      assert.ok(warnings.some(w => w.includes('arity')));
+    } finally {
+      await fromStale.close();
+    }
+  } finally {
+    await memory.close();
+    removeDir(dir);
+  }
+});
+
+test('search respects semantic opt-in, strict before/cutoff bounds, exact-mode filters, and serialized concurrent embedding', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oc-search-bounds-'));
+  let semanticOn = false;
+  let embedCalls = 0;
+  let savedCache: { starts: number[]; dim: number; vectors: Float32Array[] } | undefined;
+  const embed = async (texts: readonly string[], _task: 'document' | 'query') => {
+    embedCalls++;
+    await new Promise(resolve => setTimeout(resolve, 15));
+    return texts.map(t => Float32Array.from([/comedy|netflix|watch/i.test(t) ? 1 : 0, /alpha/i.test(t) ? 1 : 0]));
+  };
+  const vectorCache = {
+    load: () => savedCache,
+    save: (starts: readonly number[], dim: number, vectors: readonly Float32Array[]) => {
+      savedCache = { starts: [...starts], dim, vectors: vectors.map(v => Float32Array.from(v)) };
+    },
+  };
+  const memory = new Memory(dir, async () => 'summary', () => {}, undefined, 8, 10_000, {
+    embed,
+    vectorCache,
+    semanticSearch: () => semanticOn,
+  });
+  try {
+    for (let i = 0; i < 6; i++) memory.append(i % 2 === 0 ? 'user' : 'talk', `alpha item ${i}`);
+    // Message 6+ represents newer/current-turn messages that must NEVER leak when before=6
+    memory.append('user', 'Question: what alpha item did I mention? SECRET_CURRENT_TURN');
+    memory.append('talk', 'reply 7');
+    memory.append('user', 'stand-up comedy on Netflix');
+    memory.append('talk', 'reply 9');
+    memory.append('user', 'alpha item 10');
+    memory.append('talk', 'reply 11');
+
+    // 1. semanticSearch=false must make 0 embed calls
+    const lexOnly = await rankedSearchPageAsync(memory, 'alpha', { before: 6 });
+    assert.equal(embedCalls, 0, 'remote embedder must not be called while semanticSearch is off');
+    assert.doesNotMatch(lexOnly, /SECRET_CURRENT_TURN/, 'before=6 must not leak msg 6 as a hit or next neighbor');
+    assert.doesNotMatch(lexOnly, /next 6 /, 'neighborLine must respect before=6 cap');
+
+    // 2. Out-of-range before > root.length must not crash
+    const outOfRange = rankedSearchPage(memory, 'alpha', { before: 100 });
+    assert.match(outOfRange, /alpha item/);
+
+    // 3. searchTool with defaultBefore excludes the current turn in both ranked and exact modes, and exact honors role/limit/offset
+    const tool = searchTool(() => memory, () => 6);
+    const toolRanked = await tool.execute('t1', { text: 'SECRET_CURRENT_TURN alpha' });
+    const toolHitBody = toolRanked.content[0].text.split('\n').slice(1).join('\n');
+    assert.doesNotMatch(toolHitBody, /SECRET_CURRENT_TURN/, 'current-turn message must not appear in hits or neighbors');
+    assert.doesNotMatch(toolHitBody, /^6\b/m, 'message id 6 must be excluded by defaultBefore');
+    const toolExact = await tool.execute('t2', { text: 'alpha', mode: 'exact', role: 'user', limit: 1, offset: 1 });
+    assert.match(toolExact.content[0].text, /3 older messages contain "alpha"/);
+    assert.match(toolExact.content[0].text, /^2 · .*user: alpha item 2/m);
+    assert.doesNotMatch(toolExact.content[0].text, /alpha item 4/, 'offset=1 skips newest user match (id 4)');
+
+    // 4. Enable semanticSearch live and fire 3 concurrent searches -> strictly contiguous, deduplicated window starts
+    semanticOn = true;
+    await Promise.all([
+      rankedSearchPageAsync(memory, 'watch a movie tonight'),
+      rankedSearchPageAsync(memory, 'watch a movie tonight'),
+      rankedSearchPageAsync(memory, 'watch a movie tonight'),
+    ]);
+    assert.ok(embedCalls > 0, 'embedder runs once semanticSearch is enabled');
+    assert.ok(savedCache, 'vector cache saved');
+    assert.deepEqual(savedCache!.starts, [0, 4], 'concurrent searches must persist strictly deduplicated contiguous window starts');
+  } finally {
+    await memory.close();
+    removeDir(dir);
+  }
+});
+
+test('compactor enforces quota pacing after priming gate and honors 60s retry-after headers; contextFreeMerges updates live', async () => {
+  const now = 1_000_000;
+  assert.equal(parseQuotaPaceUntil({ 'Retry-After': '60' }, now), now + 60_000);
+
+  const dispatches: number[] = [];
+  let callNum = 0;
+  const comp = createCompressor({
+    model: () => ({
+      model: fakeModel(),
+      stream: (_model, _context: Context, options?: SimpleStreamOptions) => {
+        const myCall = ++callNum;
+        dispatches.push(Date.now());
+        const stream = createAssistantMessageEventStream();
+        if (myCall === 1) {
+          options?.onResponse?.({ headers: { 'retry-after': '0.18' } } as never, fakeModel());
+        }
+        const message: AssistantMessage = {
+          role: 'assistant',
+          content: [{ type: 'text', text: `user: summary ${myCall}` }],
+          api: 'anthropic-messages',
+          provider: 'anthropic',
+          model: 'fake-haiku',
+          timestamp: Date.now(),
+          stopReason: 'stop',
+          usage: emptyUsage(),
+        };
+        setTimeout(() => { stream.push({ type: 'done', reason: 'stop', message }); stream.end(); }, 10);
+        return stream;
+      },
+    }),
+    retryable: () => false,
+  });
+
+  const sharedCtx = '<chat>\n0+1|a\n1+1|b\n2+1|c\n3+1|d\n</chat>';
+  const input = (i: number) => ({ context: sharedCtx, source: `user: ${'long '.repeat(120)}${i}`, part: { l: 0, i }, images: [] });
+  await Promise.all([
+    comp(input(1), new AbortController().signal),
+    comp(input(2), new AbortController().signal),
+    comp(input(3), new AbortController().signal),
+  ]);
+  assert.equal(dispatches.length, 3);
+  assert.ok(dispatches[1] - dispatches[0] >= 140, `second waiter must respect retry-after (gap=${dispatches[1] - dispatches[0]}ms)`);
+  assert.ok(dispatches[2] - dispatches[0] >= 140, `third waiter must respect retry-after (gap=${dispatches[2] - dispatches[0]}ms)`);
+
+  // Verify contextFreeMerges getter applies live to subsequent merges
+  const dir = mkdtempSync(join(tmpdir(), 'oc-live-cfm-'));
+  let cf = false;
+  const mergeContexts: string[] = [];
+  const memory = new Memory(dir, async (inp) => {
+    if (inp.part.l > 0) mergeContexts.push(inp.context);
+    return `s(l${inp.part.l},i${inp.part.i}) ${'z'.repeat(300)}`;
+  }, () => {}, 4000, 1, 10_000, { arity: 2, contextFreeMerges: () => cf });
+  try {
+    memory.append('user', 'a'.repeat(600));
+    memory.append('user', 'b'.repeat(600));
+    await memory.settle(undefined, 'tree');
+    cf = true;
+    memory.append('user', 'c'.repeat(600));
+    memory.append('user', 'd'.repeat(600));
+    await memory.settle(undefined, 'tree');
+    assert.ok(mergeContexts[0].startsWith('<chat>'), 'first merge ran with contextFreeMerges=false');
+    assert.equal(mergeContexts[1], '', 'second merge picked up contextFreeMerges=true live');
+  } finally {
+    await memory.close();
+    removeDir(dir);
+  }
 });

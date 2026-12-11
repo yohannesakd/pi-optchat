@@ -7,8 +7,8 @@ import { ref } from './images.ts';
 /** The longest line kept without asking again, unless the host sets its own (Pi's "Summary size tolerance"). */
 export const ACCEPTED_BYTES = NODE * 1.25;
 const WARM_MS = 4 * 60_000; // Anthropic's short cache lives 5 minutes from its last use.
-/** Upper bound on a single header-driven pacing pause so an anomalous reset header never stalls compaction. */
-const MAX_PACE_MS = 15_000;
+/** Upper bound on a single header-driven pacing pause (covers standard 60s provider RPM/TPM windows while preventing anomalous stalls). */
+const MAX_PACE_MS = 65_000;
 
 /** Parses provider rate-limit headers into a pacing deadline (epoch ms) when headroom is nearly exhausted. */
 export function parseQuotaPaceUntil(headers: Record<string, string>, now = Date.now()): number | undefined {
@@ -134,11 +134,17 @@ export function createCompressor({ model: resolve, retryable, onUsage = () => {}
           ? (() => { const view = splitView(input.context, 4), stable = lastStablePiece(view); return stable >= 0 ? `${model.provider}/${model.id}/${thinking ?? 'off'}\n${view.slice(0, stable + 1).join('')}` : undefined; })()
           : undefined;
     const tries: string[] = [];
+    const waitForPace = async () => {
+      for (let waitMs = paceUntil - Date.now(); waitMs > 0; waitMs = paceUntil - Date.now()) {
+        await sleep(waitMs, signal);
+      }
+    };
     const ask = async () => {
-      const waitMs = paceUntil - Date.now();
-      if (waitMs > 0) await sleep(waitMs, signal);
+      await waitForPace();
       const warmed = prefix ? await gate(prefix, signal) : () => {};
       try {
+        // Recheck after priming gate in case the primer or a concurrent response set a new pacing deadline while we waited.
+        await waitForPace();
         const stream = streamSimple(model, { systemPrompt, messages }, {
           // A shared session id is the OpenAI prompt-cache key; SSE because over a websocket Codex would chain unrelated parallel calls on one cached connection.
           sessionId: 'optchat-compactor', transport: 'sse',

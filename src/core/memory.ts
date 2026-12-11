@@ -23,8 +23,8 @@ export type Message = Omit<Entry, 'text'>;
  * The day costs 11 bytes, and in the A/B it kept dates in the summaries and saved most date() calls. */
 export const head = ({ kind, origin, date }: Pick<Message, 'kind' | 'origin' | 'date'>) => origin ? `[IMP ${date.slice(0, 10)}] ${kind}` : kind;
 export interface Part { l: number; i: number }
-/** A summary node as stores save it. `size` is its line's bytes in a view. */
-export interface Summary extends Part { text: string; size: number }
+/** A summary node as stores save it. `size` is its line's bytes in a view; `arity` is recorded on non-binary merges (l > 0). */
+export interface Summary extends Part { text: string; size: number; arity?: number }
 /** A summary node as memory keeps it in RAM: `Memory.summary(part)` reads its text from the store. */
 export type Node = Omit<Summary, 'text'>;
 /** `part` is the node to build: a message's leaf, or the merge of its two halves. `call` is the tool call a tool result's leaf
@@ -136,14 +136,18 @@ function isMessage(value: unknown): value is Message & { text?: string } {
     && KINDS.some(kind => kind === value.kind) && typeof value.date === 'string' && (value.text === undefined || typeof value.text === 'string');
 }
 export function isSummary(value: unknown): value is Summary {
-  return object(value) && Number.isSafeInteger(value.l) && Number.isSafeInteger(value.i) && typeof value.text === 'string';
+  return object(value) && Number.isSafeInteger(value.l) && Number.isSafeInteger(value.i) && typeof value.text === 'string'
+    && (value.arity === undefined || (Number.isSafeInteger(value.arity) && (value.arity as number) >= 2));
 }
 /** A saved node without its text. Its line size is measured from the text, or, from a store that loads no texts, is the size
  * memory measured when it wrote the node. */
 function savedNode(value: unknown): Node | undefined {
   if (!object(value) || typeof value.l !== 'number' || typeof value.i !== 'number' || !Number.isSafeInteger(value.l) || !Number.isSafeInteger(value.i)) return;
+  if (value.arity !== undefined && (typeof value.arity !== 'number' || !Number.isSafeInteger(value.arity) || value.arity < 2)) return;
   const size = typeof value.text === 'string' ? lineBytes(value.text) : value.size;
-  return typeof size === 'number' && Number.isSafeInteger(size) ? { l: value.l, i: value.i, size } : undefined;
+  return typeof size === 'number' && Number.isSafeInteger(size)
+    ? { l: value.l, i: value.i, size, ...(typeof value.arity === 'number' ? { arity: value.arity } : {}) }
+    : undefined;
 }
 
 /** The log is authoritative. The tree and the view follow the recipe: the view grows a line per message and, once it passes
@@ -172,10 +176,12 @@ export class Memory {
   private readonly chat: Sawtooth;
   private readonly compaction: Sawtooth;
   readonly arity: number;
-  readonly contextFreeMerges: boolean;
+  private readonly contextFreeMergesSetting: boolean | (() => boolean);
+  get contextFreeMerges(): boolean { return typeof this.contextFreeMergesSetting === 'function' ? this.contextFreeMergesSetting() : this.contextFreeMergesSetting; }
   private _retrieval?: RetrievalIndex;
   private readonly embed?: Embedder;
   private readonly vectorCache?: VectorCache;
+  private readonly semanticSearch?: () => boolean;
   /** The last store write still running, if any. Once an append fails, later writes are skipped and appends throw, as after a failed file write. */
   private writing?: Promise<void>;
   private failed?: string;
@@ -186,7 +192,7 @@ export class Memory {
   lastError?: string;
   /** Lazily built rebuildable ranked + hybrid retrieval index over the authoritative message log. */
   get retrieval(): RetrievalIndex {
-    this._retrieval ??= new RetrievalIndex(this, this.embed, this.vectorCache);
+    this._retrieval ??= new RetrievalIndex(this, this.embed, this.vectorCache, this.semanticSearch);
     return this._retrieval;
   }
 
@@ -195,8 +201,19 @@ export class Memory {
   constructor({ store, saved }: { store: Store; saved: Saved }, private readonly compress: Compressor,
     private readonly warn: (s: string) => void = console.error,
     readonly budget = VIEW, private readonly jobs = 8, private readonly retryMs = 10_000,
-    extra: Pick<MemoryOptions, 'arity' | 'contextFreeMerges' | 'embed' | 'vectorCache'> = {}) {
-    // Resolve tree arity safely: a saved view's arity wins; an existing tree with merges (l > 0) and no saved arity stays binary (2).
+    extra: Pick<MemoryOptions, 'arity' | 'contextFreeMerges' | 'embed' | 'vectorCache' | 'semanticSearch'> = {}) {
+    // Resolve tree arity safely: authoritative merge records in saved.tree win even when view.json is missing or damaged;
+    // otherwise a saved view's arity wins; an existing tree with unlabeled merges (l > 0) and no saved arity stays binary (2).
+    const treeArities = new Set<number>();
+    let hasSavedMerges = false;
+    for (const value of saved.tree) {
+      if (object(value) && typeof value.l === 'number' && value.l > 0) {
+        hasSavedMerges = true;
+        if (typeof value.arity === 'number' && Number.isSafeInteger(value.arity) && value.arity >= 2) treeArities.add(value.arity);
+      }
+    }
+    if (treeArities.size > 1) throw new Error('Conflicting tree arities in OptChat summary log; refusing to open.');
+    const treeArity = treeArities.size === 1 ? [...treeArities][0] : undefined;
     let savedArity: number | undefined;
     if (saved.view !== undefined) {
       try {
@@ -205,11 +222,11 @@ export class Memory {
       } catch { /* handled by load() */ }
     }
     const requestedArity = extra.arity !== undefined && Number.isSafeInteger(extra.arity) && extra.arity >= 2 ? extra.arity : 2;
-    const hasSavedMerges = saved.tree.some(value => object(value) && typeof value.l === 'number' && value.l > 0);
-    this.arity = savedArity ?? (hasSavedMerges ? 2 : requestedArity);
-    this.contextFreeMerges = extra.contextFreeMerges ?? false;
+    this.arity = treeArity ?? savedArity ?? (hasSavedMerges ? 2 : requestedArity);
+    this.contextFreeMergesSetting = extra.contextFreeMerges ?? false;
     this.embed = extra.embed;
     this.vectorCache = extra.vectorCache;
+    this.semanticSearch = extra.semanticSearch;
     this.chat = new Sawtooth(budget, budget / 2, part => this.node(part), this.arity);
     this.compaction = new Sawtooth(budget / 4, budget / 8, part => this.node(part), this.arity);
     this.store = store;
@@ -226,7 +243,10 @@ export class Memory {
     for (const node of this.tree.values()) this.queueParent(node);
     for (let i = 0; i < this.root.length; i++) if (!this.node({ l: 0, i })) this.unbuilt.add(i);
     // Refolding the log gives different views than the live ones, and every cache entry would miss, so the views are saved.
-    const loaded = this.load(saved.view);
+    // If view.json recorded a different arity than authoritative tree merges, discard the stale view and rebuild it cleanly.
+    const viewCompatible = savedArity === undefined || savedArity === this.arity;
+    if (!viewCompatible) this.warn('Rebuilt the memory view: saved view arity does not match the tree.');
+    const loaded = viewCompatible ? this.load(saved.view) : 0;
     for (let i = loaded; i < this.root.length; i++) { this.push(i); this.fit(i + 1); }
     this.fit(); this.save(); this.schedule();
   }
@@ -405,11 +425,11 @@ export class Memory {
       this.warn(`Compactor ${partStart(part, this.arity)}+${this.arity ** part.l}: ${error.message} (kept its start instead)`);
     }
     if (this.stopped) return;
-    const node = { ...part, text, size: lineBytes(text) };
+    const node: Summary = { ...part, text, size: lineBytes(text), ...(part.l > 0 && this.arity !== 2 ? { arity: this.arity } : {}) };
     // A failed node write fails the build, which is retried.
     const written = this.enqueue(this.keeping(this.unsaved.summaries, key(part), text, () => this.store.appendNode(node)), error => { throw error; });
     if (written) await written;
-    this.tree.set(key(part), { ...part, size: node.size }); this.retryAt.delete(key(part)); this.merges.delete(key(part)); this.queueParent(part);
+    this.tree.set(key(part), { ...part, size: node.size, ...(node.arity !== undefined ? { arity: node.arity } : {}) }); this.retryAt.delete(key(part)); this.merges.delete(key(part)); this.queueParent(part);
     if (!part.l) { this.unbuilt.delete(part.i); this.chat.built(part.i); this.compaction.built(part.i); }
     if (!this.retryAt.size) this.lastError = undefined;
     if (this.fit()) this.save();
@@ -600,11 +620,12 @@ export interface MemoryOptions {
   jobs?: number;
   retryMs?: number;
   arity?: number;
-  contextFreeMerges?: boolean;
+  contextFreeMerges?: boolean | (() => boolean);
   embed?: Embedder;
   vectorCache?: VectorCache;
+  semanticSearch?: () => boolean;
 }
 /** Loads a store and opens its memory. */
-export async function openMemory(store: Store, compress: Compressor, { warn, budget, jobs, retryMs, arity, contextFreeMerges, embed, vectorCache }: MemoryOptions = {}) {
-  return new Memory({ store, saved: await store.load() }, compress, warn, budget, jobs, retryMs, { arity, contextFreeMerges, embed, vectorCache });
+export async function openMemory(store: Store, compress: Compressor, { warn, budget, jobs, retryMs, arity, contextFreeMerges, embed, vectorCache, semanticSearch }: MemoryOptions = {}) {
+  return new Memory({ store, saved: await store.load() }, compress, warn, budget, jobs, retryMs, { arity, contextFreeMerges, embed, vectorCache, semanticSearch });
 }

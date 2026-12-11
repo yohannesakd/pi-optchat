@@ -84,6 +84,7 @@ export default function optchat(pi: ExtensionAPI) {
   /** After a mid-turn refresh (#146), the run is sent from here on, after its task; 0 sends it whole. */
   let keep = 0;
   let view: string | undefined;
+  let searchCutoff: number | undefined;
   let runStarted = false;
   /** The run was started by a custom message (`sendMessage` with `triggerTurn` while idle): its first message is that input, shown or hidden. */
   let wake = false;
@@ -249,7 +250,7 @@ export default function optchat(pi: ExtensionAPI) {
       await old.memory.close(); await checkpoints;
     } finally {
       await old.memory.close(); await old.unlock(); active = undefined;
-      run = []; previous = []; logged = 0; keep = 0; view = undefined; runStarted = false; receipts.clear(); idle = () => true;
+      run = []; previous = []; logged = 0; keep = 0; view = undefined; searchCutoff = undefined; runStarted = false; receipts.clear(); idle = () => true;
       untitle?.(); untitle = undefined; title.clear(); working = false;
       unstatus?.(); unstatus = undefined;
     }
@@ -308,9 +309,10 @@ export default function optchat(pi: ExtensionAPI) {
         warn: warning => ctx.ui.notify(warning, 'error'),
         jobs: config.jobs,
         arity: config.treeArity,
-        contextFreeMerges: config.contextFreeMerges,
+        contextFreeMerges: () => config.contextFreeMerges,
         embed: createGeminiEmbedder(ctx.modelRegistry),
         vectorCache: fileVectorCache(memDir),
+        semanticSearch: () => config.semanticSearch,
       });
       openingMemory = memory;
       const inbox = new Inbox(dir);
@@ -511,7 +513,7 @@ export default function optchat(pi: ExtensionAPI) {
     if (rpcWindow) { await rpcWindow.beforeRun(event); return; }
     if (!active) return; // Plain Pi run: leave Pi's own prompt untouched.
     const a = active;
-    flush(); run = []; logged = 0; keep = 0; view = undefined; runStarted = true; wake = event.messageType === 'custom';
+    flush(); run = []; logged = 0; keep = 0; view = undefined; searchCutoff = undefined; runStarted = true; wake = event.messageType === 'custom';
     previous = a.config.previousExchange ? previousExchange(ctx.sessionManager.getBranch(), a.config.previousExchangeKB * 1000) : [];
     pi.appendEntry(RUN_BOUNDARY, { state: 'start' });
     // Pi's own prompt sections (AGENTS.md files, skills, cwd) stay; the profile's instructions go last.
@@ -581,6 +583,7 @@ export default function optchat(pi: ExtensionAPI) {
         show();
         const unsubscribe = a.memory.onChange(show);
         try { await a.memory.settle(ctx.signal); } finally { unsubscribe(); ctx.ui.setWorkingMessage(); }
+        searchCutoff = a.memory.root.length; // Exclude this turn's question and tool messages from historical search.
         view = a.memory.render(); // Capture old history before logging the new input.
         flush();
       }
@@ -628,6 +631,7 @@ export default function optchat(pi: ExtensionAPI) {
     // A report steered into this run that never reached it (Esc or a dequeue cleared Pi's queue) is sent again, now as its own turn.
     if (active && !fault && !stopping) for (const r of reports) if (r.steered && !r.batch) sendReport(r);
     if (runStarted) pi.appendEntry(RUN_BOUNDARY, { state: 'end' });
+    searchCutoff = undefined;
     runStarted = false; status(ctx);
     working = false; showTitle(ctx);
     if (active) {
@@ -641,7 +645,7 @@ export default function optchat(pi: ExtensionAPI) {
   const memory = () => rpcWindow?.memory() ?? required().memory;
   const [zoom, date] = memoryTools(memory, id => rpcWindow ? rpcWindow.transcript(id) : required().children.transcript(id));
   pi.registerTool(zoom); pi.registerTool(date);
-  pi.registerTool({ ...searchTool(memory), defaultActive: false });
+  pi.registerTool({ ...searchTool(memory, () => searchCutoff), defaultActive: false });
   // The tool and its prompt line change together, once per toggle, so the cached prefix is otherwise stable.
   const syncSearch = ({ memorySearch }: ProfileConfig) => {
     const tools = pi.getActiveTools();

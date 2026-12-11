@@ -172,6 +172,7 @@ export class RetrievalIndex {
     private readonly memory: Memory,
     private readonly embed?: Embedder,
     private readonly vectorCache?: VectorCache,
+    private readonly semanticEnabled?: () => boolean,
   ) {}
 
   /** Lazily indexes any newly appended messages up to `memory.root.length`. */
@@ -216,9 +217,10 @@ export class RetrievalIndex {
   }
 
   private windowMembers(startId: number, cap: number): number[] {
+    const safeCap = Math.max(0, Math.min(cap, this.memory.root.length));
     const cached = this.windowMemberIds.get(startId);
-    if (cached) return cached;
-    const endId = Math.min(cap, startId + WINDOW_SIZE);
+    if (cached && startId + WINDOW_SIZE <= safeCap) return cached;
+    const endId = Math.min(safeCap, startId + WINDOW_SIZE);
     const members: number[] = [];
     for (let i = startId; i < endId; i++) {
       if (!this.memory.isMemoryCopy(i)) members.push(i);
@@ -226,10 +228,15 @@ export class RetrievalIndex {
     return members;
   }
 
-  /** Lazily syncs semantic embeddings for complete 6-message windows (plus persisted cache if available). */
-  private async syncSemantic(signal?: AbortSignal) {
-    if (!this.embed) return;
-    if (this.semanticSyncing) { await this.semanticSyncing; }
+  /** Lazily syncs semantic embeddings for complete 6-message windows strictly below `upTo` (single-owner serialized). */
+  private async syncSemantic(signal?: AbortSignal, upTo = this.memory.root.length) {
+    if (!this.embed || (this.semanticEnabled && !this.semanticEnabled())) return;
+    const limit = Math.max(0, Math.min(upTo, this.memory.root.length));
+    while (this.semanticSyncing) {
+      await this.semanticSyncing.catch(() => {});
+      if (signal?.aborted) return;
+    }
+    if (this.semanticLoaded && this.semanticStarts.length * WINDOW_STEP + WINDOW_SIZE > limit) return;
     const run = async () => {
       if (!this.semanticLoaded) {
         this.semanticLoaded = true;
@@ -245,10 +252,9 @@ export class RetrievalIndex {
           }
         }
       }
-      const total = this.memory.root.length;
       const missingStarts: number[] = [];
       const missingTexts: string[] = [];
-      for (let startId = this.semanticStarts.length * WINDOW_STEP; startId + WINDOW_SIZE <= total; startId += WINDOW_STEP) {
+      for (let startId = this.semanticStarts.length * WINDOW_STEP; startId + WINDOW_SIZE <= limit; startId += WINDOW_STEP) {
         const txt = this.windowText(startId, startId + WINDOW_SIZE);
         missingStarts.push(startId);
         missingTexts.push(txt || ' ');
@@ -257,11 +263,14 @@ export class RetrievalIndex {
       let added = 0;
       try {
         for (let off = 0; off < missingStarts.length; off += EMBED_BATCH_SIZE) {
+          if (signal?.aborted) break;
           const batchTexts = missingTexts.slice(off, off + EMBED_BATCH_SIZE);
           const batchStarts = missingStarts.slice(off, off + EMBED_BATCH_SIZE);
           const vecs = await this.embed!(batchTexts, 'document', signal);
           if (vecs.length !== batchTexts.length) break;
           for (let j = 0; j < vecs.length; j++) {
+            const expectedStart = this.semanticStarts.length * WINDOW_STEP;
+            if (batchStarts[j] !== expectedStart) continue;
             const v = normalize(vecs[j]);
             if (!this.semanticDim) this.semanticDim = v.length;
             this.semanticStarts.push(batchStarts[j]);
@@ -275,25 +284,28 @@ export class RetrievalIndex {
         }
       }
     };
-    this.semanticSyncing = run().finally(() => { this.semanticSyncing = undefined; });
-    await this.semanticSyncing;
+    const promise = run().finally(() => { if (this.semanticSyncing === promise) this.semanticSyncing = undefined; });
+    this.semanticSyncing = promise;
+    await promise;
   }
 
-  /** Runs hybrid semantic + lexical search when an embedder is available; falls back to lexical BM25 on error or offline. */
+  /** Runs hybrid semantic + lexical search when an embedder is available and enabled; falls back to lexical BM25 on error or offline. */
   async searchAsync(query: string, options: RankedSearchOptions = {}, signal?: AbortSignal): Promise<RankedHit[]> {
     this.sync();
-    if (!this.embed || options.semanticHits !== undefined) return this.search(query, options);
+    if (!this.embed || (this.semanticEnabled && !this.semanticEnabled()) || options.semanticHits !== undefined) return this.search(query, options);
+    const cap = Math.max(0, Math.min(options.before ?? this.memory.root.length, this.memory.root.length));
+    if (cap === 0) return [];
     try {
-      await this.syncSemantic(signal);
+      await this.syncSemantic(signal, cap);
       if (!this.semanticVectors.length) return this.search(query, options);
       const qVecs = await this.embed([query], 'query', signal);
       if (!qVecs.length) return this.search(query, options);
       const qv = normalize(qVecs[0]);
-      const cap = options.before ?? this.memory.root.length;
       const scored: { startId: number; score: number }[] = [];
       for (let i = 0; i < this.semanticStarts.length; i++) {
         const startId = this.semanticStarts[i];
-        if (startId >= cap) continue;
+        // Strictly exclude any window that includes a message at or after `cap`.
+        if (startId + WINDOW_SIZE > cap) continue;
         scored.push({ startId, score: dot(qv, this.semanticVectors[i]) });
       }
       scored.sort((a, b) => b.score - a.score || b.startId - a.startId);
@@ -363,8 +375,8 @@ export class RetrievalIndex {
     const { role = 'all', before, semanticHits } = options;
     const queryTokens = tokenize(query);
     const needle = query.trim().toLowerCase();
-    const cap = before ?? this.memory.root.length;
-    if (!queryTokens.length && !needle) return [];
+    const cap = Math.max(0, Math.min(before ?? this.memory.root.length, this.memory.root.length));
+    if ((!queryTokens.length && !needle) || cap === 0) return [];
 
     const rrf = new Map<number, number>();
     const addScore = (id: number, delta: number) => {
@@ -375,14 +387,16 @@ export class RetrievalIndex {
 
     const candidateDepth = 80;
     if (role !== 'user') {
-      const fullHits = this.fullIdx.search(queryTokens, candidateDepth, before);
+      const fullHits = this.fullIdx.search(queryTokens, candidateDepth, cap);
       fullHits.forEach((h, rank) => addScore(h.id, 1.0 / (RRF_K + rank)));
     }
 
-    const userHits = this.userIdx.search(queryTokens, candidateDepth, before);
+    const userHits = this.userIdx.search(queryTokens, candidateDepth, cap);
     userHits.forEach((h, rank) => addScore(h.id, 1.3 / (RRF_K + rank)));
 
-    const winHits = this.windowIdx.search(queryTokens, candidateDepth, before);
+    // Strictly restrict window BM25 to windows completely below `cap` so newer messages never leak into window scores.
+    const windowBefore = Math.max(0, cap - WINDOW_SIZE + 1);
+    const winHits = windowBefore > 0 ? this.windowIdx.search(queryTokens, candidateDepth, windowBefore) : [];
     winHits.forEach((h, rank) => {
       const members = this.windowMemberIds.get(h.id);
       if (!members?.length) return;
@@ -390,8 +404,9 @@ export class RetrievalIndex {
       if (best !== undefined) addScore(best, 1.0 / (RRF_K + rank));
     });
 
-    // Score the trailing partial window (newest messages not yet in a full 6-message window).
-    const tailStart = this.indexedWindows * WINDOW_STEP;
+    // Score the trailing partial window (messages strictly below `cap` not covered by a complete `< cap` window).
+    const completeWindowsBeforeCap = cap >= WINDOW_SIZE ? Math.floor((cap - WINDOW_SIZE) / WINDOW_STEP) + 1 : 0;
+    const tailStart = completeWindowsBeforeCap * WINDOW_STEP;
     if (tailStart < cap && queryTokens.length) {
       const tailMembers = this.windowMembers(tailStart, cap);
       if (tailMembers.length) {
@@ -406,7 +421,7 @@ export class RetrievalIndex {
 
     // Exact case-insensitive substring boost so exact names, error codes, paths, and IDs rank at the top.
     if (needle.length >= 2) {
-      const exact = this.memory.search(needle, before);
+      const exact = this.memory.search(needle, cap);
       exact.slice(0, 40).forEach((entry, rank) => {
         if (role === 'user' && entry.kind !== 'user') return;
         addScore(entry.i, 0.06 + 0.5 / (RRF_K + rank));
@@ -488,8 +503,8 @@ function centeredSnippet(text: string, query: string, maxLen: number): string {
   return `${at > 0 ? '…' : ''}${flat(cut)}${at + maxLen < text.length ? '…' : ''}`;
 }
 
-function neighborLine(memory: Memory, id: number): string | undefined {
-  if (id < 0 || id >= memory.root.length || memory.isMemoryCopy(id)) return undefined;
+function neighborLine(memory: Memory, id: number, cap: number): string | undefined {
+  if (id < 0 || id >= cap || memory.isMemoryCopy(id)) return undefined;
   const entry = memory.root[id];
   const raw = memory.text(id);
   const body = raw.length <= NEIGHBOR_SNIPPET ? flat(raw) : `${flat(raw.slice(0, NEIGHBOR_SNIPPET).replace(/[\ud800-\udbff]$/, ''))}…`;
@@ -499,6 +514,7 @@ function neighborLine(memory: Memory, id: number): string | undefined {
 function formatRankedHits(memory: Memory, query: string, hits: RankedHit[], options: RankedSearchOptions = {}): string {
   const limit = Math.min(Math.max(1, options.limit ?? RANKED_SEARCH_DEFAULT_LIMIT), RANKED_SEARCH_MAX_LIMIT);
   const offset = Math.max(0, options.offset ?? 0);
+  const cap = Math.max(0, Math.min(options.before ?? memory.root.length, memory.root.length));
   const older = options.before === undefined ? '' : ` older than ${options.before}`;
   if (!hits.length) return `No messages match "${query}"${older}.`;
   if (offset >= hits.length) return `No more matches for "${query}" at offset ${offset} (${hits.length} total).`;
@@ -512,8 +528,8 @@ function formatRankedHits(memory: Memory, query: string, hits: RankedHit[], opti
     const iso = entry.date.slice(0, 16).replace('T', ' ');
     const main = `${entry.i}${span} · ${iso} · ${head(entry)}: ${snippet}`;
     if (idx >= NEIGHBOR_TOP_K) return main;
-    const prev = neighborLine(memory, entry.i - 1);
-    const next = neighborLine(memory, entry.i + 1);
+    const prev = neighborLine(memory, entry.i - 1, cap);
+    const next = neighborLine(memory, entry.i + 1, cap);
     const ctx = [prev ? `  prev ${prev}` : '', next ? `  next ${next}` : ''].filter(Boolean);
     return ctx.length ? `${main}\n${ctx.join('\n')}` : main;
   });
