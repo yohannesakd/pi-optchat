@@ -1,11 +1,12 @@
 import { Type, type Static } from 'typebox';
-import { flat, head, PAGE, start, type Memory } from './memory.ts';
+import { flat, head, PAGE, partStart, type Memory } from './memory.ts';
 import { loadImages } from './images.ts';
+import { RANKED_SEARCH_DEFAULT_LIMIT, RANKED_SEARCH_MAX_LIMIT, rankedSearchPageAsync } from './retrieval.ts';
 export const result = (text: string) => ({ content: [{ type: 'text' as const, text }], details: {} });
 export const SEARCH_PAGE = 20;
 const SNIPPET = 200;
 
-/** One page of hits, each with its id, the view line holding it, its date and a snippet around the first match; at most ~5 KB. */
+/** One page of exact substring hits, newest first, each with its id, view line, date and snippet around the first match; at most ~5 KB. */
 export function searchPage(memory: Memory, text: string, before?: number) {
   const hits = memory.search(text, before), older = before === undefined ? '' : 'older ';
   if (!hits.length) return `No ${older}messages contain "${text}".`;
@@ -16,7 +17,7 @@ export function searchPage(memory: Memory, text: string, before?: number) {
     const snippet = flat(text.slice(at, at + SNIPPET).replace(/^[\udc00-\udfff]|[\ud800-\udbff]$/g, ''));
     // The live view, which may have folded since the turn's snapshot: its lines are built, so zoom always opens them.
     const line = memory.covering(entry.i); // Named only when the hit is inside a summary line.
-    return `${entry.i}${line?.l ? ` (in ${start(line)}+${2 ** line.l})` : ''} · ${new Date(entry.date).toString().slice(0, 21)} · ${head(entry)}: ${at ? '…' : ''}${snippet}${at + SNIPPET < text.length ? '…' : ''}`;
+    return `${entry.i}${line?.l ? ` (in ${partStart(line, memory.arity)}+${memory.arity ** line.l})` : ''} · ${new Date(entry.date).toString().slice(0, 21)} · ${head(entry)}: ${at ? '…' : ''}${snippet}${at + SNIPPET < text.length ? '…' : ''}`;
   });
   const more = hits.length > page.length ? `\nOlder matches: search again with before: ${page[page.length - 1].i}.` : '';
   return `${hits.length} ${older}${hits.length === 1 ? 'message contains' : 'messages contain'} "${text}", newest first:\n${lines.join('\n')}${more}`;
@@ -39,7 +40,7 @@ export function runPage(text: string, offset = 0, limit = PAGE) {
  * no such run. Without it, zoom says nothing of runs. */
 export function memoryTools(memory: () => Memory, runs?: (id: string) => string | undefined) {
   return [
-    { name: 'zoom', label: 'Zoom memory', description: `Open the line id+n of the view into the two lines of n/2 under it; n = 1 (the default) gives the message whole. A message over ${PAGE.toLocaleString('en-US')} characters comes in pages; offset and limit (characters) read any part of it, and are not needed for a shorter one. A message's images come back with it.${runs ? ' zoom("<run id>") gives a subagent\'s whole chat so far, in the same pages.' : ''}`,
+    { name: 'zoom', label: 'Zoom memory', description: `Open the line id+n of the view into its child summary lines; n = 1 (the default) gives the message whole. A message over ${PAGE.toLocaleString('en-US')} characters comes in pages; offset and limit (characters) read any part of it, and are not needed for a shorter one. A message's images come back with it.${runs ? ' zoom("<run id>") gives a subagent\'s whole chat so far, in the same pages.' : ''}`,
       parameters: zoomParameters,
       async execute(_id: string, { id, n = 1, offset, limit }: Static<typeof zoomParameters>) {
         if (typeof id === 'string') {
@@ -58,7 +59,19 @@ export function memoryTools(memory: () => Memory, runs?: (id: string) => string 
   ] as const;
 }
 
+const searchParameters = Type.Object({
+  text: Type.String({ minLength: 1 }),
+  role: Type.Optional(Type.Union([Type.Literal('all'), Type.Literal('user')])),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: RANKED_SEARCH_MAX_LIMIT })),
+  offset: Type.Optional(Type.Integer({ minimum: 0 })),
+  before: Type.Optional(Type.Integer({ minimum: 0 })),
+  mode: Type.Optional(Type.Union([Type.Literal('ranked'), Type.Literal('exact')])),
+});
+
 export const searchTool = (memory: () => Memory) => ({ name: 'search', label: 'Search memory',
-  description: `Find the original messages that contain text (plain text, any case), newest first, ${SEARCH_PAGE} at a time; before: id continues with older ones. zoom(id, 1) gives a hit whole.`,
-  parameters: Type.Object({ text: Type.String({ minLength: 1 }), before: Type.Optional(Type.Integer({ minimum: 0 })) }),
-  async execute(_id: string, args: { text: string; before?: number }) { return result(searchPage(memory(), args.text, args.before)); } });
+  description: `Ranked hybrid search over original messages (default ${RANKED_SEARCH_DEFAULT_LIMIT} diversified hits with dates and neighbor context; paginate with offset, filter to user statements with role: "user", or restrict older hits with before: id; mode: "exact" does newest-first exact substring match). Use zoom(id, 1) to read a hit whole.`,
+  parameters: searchParameters,
+  async execute(_id: string, args: Static<typeof searchParameters>, signal?: AbortSignal) {
+    if (args.mode === 'exact') return result(searchPage(memory(), args.text, args.before));
+    return result(await rankedSearchPageAsync(memory(), args.text, { role: args.role, limit: args.limit, offset: args.offset, before: args.before }, signal));
+  } });

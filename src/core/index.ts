@@ -3,11 +3,12 @@
  * Only what a host needs is exported here; Pi's own code imports the modules directly. */
 export { isEntry, Memory, openMemory, Refused, VIEW, type Compression, type Compressor, type Entry, type Kind, type MemoryOptions, type Origin, type Part, type Summary } from './memory.ts';
 export { isMime, type ImageStore, type Lease, type Mime, type Saved, type Store } from './store.ts';
-export { ACCEPTED_BYTES, createCompressor, type CompactorModel, type CompressorOptions, type Retryable } from './compactor.ts';
+export { ACCEPTED_BYTES, createCompressor, parseQuotaPaceUntil, type CompactorModel, type CompressorOptions, type Retryable } from './compactor.ts';
 export { cacheGeminiPayload, cachePayload, cachePayloadFor, GEMINI_BLOCK_LINES, isGeminiApi, type CacheOptions } from './cache.ts';
-export { allowSearch, CHILD, COMPACT, CONTINUITY, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './prompts.ts';
+export { allowSearch, CHILD, COMPACT, COMPACT_MERGE, CONTINUITY, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './prompts.ts';
 export { boundedMessage, childInput, completedExchange, logMessage, refreshBudget, refreshedRun, refreshPoint, said, textContent, withView, type AnyMessage, type ImageRef } from './messages.ts';
 export { memoryTools, searchTool } from './tools.ts';
+export { rankedSearchPage, rankedSearchPageAsync, RetrievalIndex, stemToken, tokenize, type Embedder, type RankedHit, type RankedSearchOptions, type VectorCache } from './retrieval.ts';
 export { decode, isImage, loadImage, loadImages, ref, refName } from './images.ts';
 export type { ImageContent } from '@earendil-works/pi-ai';
 export { chronological, deduplicate, planImport, runImport, type ImportedEntry, type ImportMode } from './import.ts';

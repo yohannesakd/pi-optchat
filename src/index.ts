@@ -9,6 +9,7 @@ import { Type } from 'typebox';
 import { Memory } from './memory.ts';
 import { atomicWrite, storeFor } from './store.ts';
 import { createCompressor } from './compactor.ts';
+import { createGeminiEmbedder, fileVectorCache } from './embeddings.ts';
 import { applyConfig, createProfile, describeOwner, holdProfile, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profilePath, readInstructions, type ModelChoice, rememberProfile, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
 import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './core/prompts.ts';
 import { MASTER, modelsHint } from './prompts.ts';
@@ -300,9 +301,17 @@ export default function optchat(pi: ExtensionAPI) {
       const pending = join(dir, 'pending-reports.json');
       const saved: unknown = existsSync(pending) ? JSON.parse(readFileSync(pending, 'utf8')) : [];
       if (!Array.isArray(saved) || !saved.every(isPendingReport)) throw new Error('Invalid pending report journal.');
-      const memory = await Memory.open(memoryDirectory(dir), createCompressor(ctx.modelRegistry, () => config.compactor, { onUsage: message => {
+      const memDir = memoryDirectory(dir);
+      const memory = await Memory.open(memDir, createCompressor(ctx.modelRegistry, () => config.compactor, { onUsage: message => {
         usage.compression(message, 'compactor', sessionId);
-      }, limits: dir, accepted: () => config.summaryAcceptBytes }), { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs });
+      }, limits: dir, accepted: () => config.summaryAcceptBytes }), {
+        warn: warning => ctx.ui.notify(warning, 'error'),
+        jobs: config.jobs,
+        arity: config.treeArity,
+        contextFreeMerges: config.contextFreeMerges,
+        embed: createGeminiEmbedder(ctx.modelRegistry),
+        vectorCache: fileVectorCache(memDir),
+      });
       openingMemory = memory;
       const inbox = new Inbox(dir);
       const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);
@@ -594,7 +603,7 @@ export default function optchat(pi: ExtensionAPI) {
       return { messages: [{ role: 'system', content: 'OptChat context unavailable. Stop.', timestamp: 0 }] };
     }
   });
-  pi.on('before_provider_request', (event, ctx) => cachePayloadFor(ctx.model?.api, event.payload, { system: true }));
+  pi.on('before_provider_request', (event, ctx) => cachePayloadFor(ctx.model?.api, event.payload, { system: true, ...(active?.config.cacheTtl1h ? { ttl: '1h' } : {}) }));
   pi.on('cache_warming_decision', () => ({ action: 'stop' }));
   pi.on('session_before_compact', (_event, ctx) => {
     if (rpcWindow) return; // Its conversation isn't in memory: Pi's compaction keeps it in bounds.
@@ -759,7 +768,7 @@ export default function optchat(pi: ExtensionAPI) {
       const compress = createCompressor(ctx.modelRegistry, () => model ?? a.config.compactor, { onUsage: message => {
         a.usage.compression(message, 'import', ctx.sessionManager.getSessionId());
       }, limits: a.dir, accepted: () => a.config.summaryAcceptBytes });
-      const completed = await start.follow(job, (signal, progress) => importRun = runImport(a.dir, compress, signal, a.config.jobs, progress), signal);
+      const completed = await start.follow(job, (signal, progress) => importRun = runImport(a.dir, compress, signal, a.config.jobs, progress, { arity: a.config.treeArity, contextFreeMerges: a.config.contextFreeMerges }), signal);
       ctx.ui.notify(completed ? `Imported ${job.added} messages into ${a.name}. Previous memory retained at ${job.previous === '.' ? a.dir : join(a.dir, job.previous)}.`
         : 'Import paused. Use /optchat import to resume. Other profiles remain available.', 'info');
     })();

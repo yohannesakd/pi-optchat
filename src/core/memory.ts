@@ -1,5 +1,6 @@
 import type { ImageContent } from '@earendil-works/pi-ai';
 import { namedImages } from './images.ts';
+import { RetrievalIndex, type Embedder, type VectorCache } from './retrieval.ts';
 import type { Saved, Store } from './store.ts';
 
 export const NODE = 512;
@@ -30,7 +31,7 @@ export type Node = Omit<Summary, 'text'>;
  * answers, raw, since its own line is often not built yet (#153). `images` are the kept images a leaf's `source` names, with
  * those names, in order (none for a merge): a message with any is compressed even when short, since its line is all that merges
  * will ever know of them. */
-export interface Compression { context: string; source: string; part: Part; historical?: boolean; call?: { i: number; text: string }; images: { name: string; image: ImageContent }[] }
+export interface Compression { context: string; source: string; part: Part; arity?: number; historical?: boolean; call?: { i: number; text: string }; images: { name: string; image: ImageContent }[] }
 export type Compressor = (input: Compression, signal: AbortSignal) => Promise<string>;
 /** A compressor throws this when the model itself gives no line for an input (a refusal, 5 cut-off or empty replies):
  * asked again it fails alike, so the node keeps the start of its source instead of being retried forever (#193). */
@@ -40,6 +41,15 @@ const UNBUILT = '(not summarized yet: zoom it)';
 const CLIPPED = '(not summarized: zoom it)';
 export const start = ({ l, i }: Part) => i * 2 ** l;
 export const end = (part: Part) => start(part) + 2 ** part.l;
+export const partStart = ({ l, i }: Part, arity = 2) => i * arity ** l;
+export const partEnd = (part: Part, arity = 2) => partStart(part, arity) + arity ** part.l;
+/** Exact integer log base `arity`, or -1 when `n` is not an exact power of `arity`. */
+function exactLog(n: number, arity: number): number {
+  if (!Number.isSafeInteger(n) || n < 1) return -1;
+  let l = 0, cur = 1;
+  while (cur < n) { cur *= arity; l++; }
+  return cur === n ? l : -1;
+}
 // ignoreBOM keeps a leading U+FEFF, as Buffer did.
 const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { ignoreBOM: true });
 export const bytes = (s: string) => encoder.encode(s).length;
@@ -59,34 +69,41 @@ export function cap(text: string, limit = CAP) {
   const tail = text.slice(/[\udc00-\udfff]/.test(text[text.length - half]) ? text.length - half + 1 : text.length - half);
   return head + notice(text.length - head.length - tail.length) + tail;
 }
-/** The index of the view's most due pair of sibling lines whose parent is built, or -1 (recipe §3.2). A pair is as due as
- * long ago it ended, in its own line size; equal pairs go oldest first. This is the order of Taelin's rollback push. */
-export function mostDue(view: readonly Part[], total: number, built: (part: Part) => boolean) {
+/** The index of the view's most due group of `arity` sibling lines whose parent is built, or -1 (recipe §3.2). A group is as due as
+ * long ago it ended, in its own line size; equal groups go oldest first. This is the order of Taelin's rollback push. */
+export function mostDue(view: readonly Part[], total: number, built: (part: Part) => boolean, arity = 2) {
   let best = -1, due = -Infinity;
-  for (let j = 0; j + 1 < view.length; j++) {
-    const a = view[j], b = view[j + 1];
-    if (a.l !== b.l || a.i % 2 || b.i !== a.i + 1) continue;
-    const age = (total - (end(b) - 1)) / 2 ** a.l;
-    if (age > due && built({ l: a.l + 1, i: a.i / 2 })) { best = j; due = age; }
+  for (let j = 0; j + arity <= view.length; j++) {
+    const a = view[j];
+    if (a.i % arity) continue;
+    let aligned = true;
+    for (let k = 1; k < arity; k++) {
+      const sibling = view[j + k];
+      if (sibling.l !== a.l || sibling.i !== a.i + k) { aligned = false; break; }
+    }
+    if (!aligned) continue;
+    const last = view[j + arity - 1];
+    const age = (total - (partEnd(last, arity) - 1)) / arity ** a.l;
+    if (age > due && built({ l: a.l + 1, i: a.i / arity })) { best = j; due = age; }
   }
   return best;
 }
 /** A view (recipe §3.2): lines that tile the log, oldest first. It grows a line per message and, once over `high` bytes or when
- * forced, merges its most due pairs in one batch down to `low`, merging what it can at each change until then. */
+ * forced, merges its most due sibling groups in one batch down to `low`, merging what it can at each change until then. */
 class Sawtooth {
   readonly parts: Part[] = [];
   private measured = 0;
   merging = false;
-  constructor(private readonly high: number, private readonly low: number, private readonly node: (part: Part) => Node | undefined) {}
-  private lineSize(part: Part) { return bytes(`${start(part)}+${2 ** part.l}|\n`) + (this.node(part)?.size ?? UNBUILT_BYTES); }
+  constructor(private readonly high: number, private readonly low: number, private readonly node: (part: Part) => Node | undefined, private readonly arity = 2) {}
+  private lineSize(part: Part) { return bytes(`${partStart(part, this.arity)}+${this.arity ** part.l}|\n`) + (this.node(part)?.size ?? UNBUILT_BYTES); }
   get size() { return VIEW_FRAME_BYTES + this.measured + (this.parts.length ? 0 : 1); } // render() keeps a blank line in an empty view.
   push(part: Part) { this.parts.push(part); this.measured += this.lineSize(part); }
   /** The line covering message `at`. The lines tile the log in order, so a binary search finds it. */
   covering(at: number): Part | undefined {
     for (let lo = 0, hi = this.parts.length - 1; lo <= hi;) {
       const mid = (lo + hi) >> 1, p = this.parts[mid];
-      if (end(p) <= at) lo = mid + 1;
-      else if (start(p) > at) hi = mid - 1;
+      if (partEnd(p, this.arity) <= at) lo = mid + 1;
+      else if (partStart(p, this.arity) > at) hi = mid - 1;
       else return p;
     }
   }
@@ -96,10 +113,12 @@ class Sawtooth {
   fit(total: number, force = false) {
     const lines = this.parts.length;
     if (force || this.size > this.high) this.merging = true;
-    for (let best: number; this.merging && this.size > this.low && (best = mostDue(this.parts, total, part => !!this.node(part))) >= 0;) {
-      const a = this.parts[best], b = this.parts[best + 1], parent = { l: a.l + 1, i: a.i / 2 };
-      this.measured += this.lineSize(parent) - this.lineSize(a) - this.lineSize(b);
-      this.parts.splice(best, 2, parent);
+    for (let best: number; this.merging && this.size > this.low && (best = mostDue(this.parts, total, part => !!this.node(part), this.arity)) >= 0;) {
+      const a = this.parts[best], parent = { l: a.l + 1, i: a.i / this.arity };
+      let removed = 0;
+      for (let k = 0; k < this.arity; k++) removed += this.lineSize(this.parts[best + k]);
+      this.measured += this.lineSize(parent) - removed;
+      this.parts.splice(best, this.arity, parent);
     }
     if (this.size <= this.low) this.merging = false;
     return this.parts.length < lines;
@@ -152,6 +171,11 @@ export class Memory {
   private stopped = false;
   private readonly chat: Sawtooth;
   private readonly compaction: Sawtooth;
+  readonly arity: number;
+  readonly contextFreeMerges: boolean;
+  private _retrieval?: RetrievalIndex;
+  private readonly embed?: Embedder;
+  private readonly vectorCache?: VectorCache;
   /** The last store write still running, if any. Once an append fails, later writes are skipped and appends throw, as after a failed file write. */
   private writing?: Promise<void>;
   private failed?: string;
@@ -160,14 +184,34 @@ export class Memory {
    * resolve, so a host whose store writes behind checks this to learn its log lost its tail. */
   get saveError() { return this.failed; }
   lastError?: string;
+  /** Lazily built rebuildable ranked + hybrid retrieval index over the authoritative message log. */
+  get retrieval(): RetrievalIndex {
+    this._retrieval ??= new RetrievalIndex(this, this.embed, this.vectorCache);
+    return this._retrieval;
+  }
 
   /** `saved` is what `store.load()` gave (see `openMemory`). `jobs`: summaries built at once, and how many unbuilt lines a new
    * message's node waits behind. Pi's chat and imports pass the "Summaries at once" setting. */
   constructor({ store, saved }: { store: Store; saved: Saved }, private readonly compress: Compressor,
     private readonly warn: (s: string) => void = console.error,
-    readonly budget = VIEW, private readonly jobs = 8, private readonly retryMs = 10_000) {
-    this.chat = new Sawtooth(budget, budget / 2, part => this.node(part));
-    this.compaction = new Sawtooth(budget / 4, budget / 8, part => this.node(part));
+    readonly budget = VIEW, private readonly jobs = 8, private readonly retryMs = 10_000,
+    extra: Pick<MemoryOptions, 'arity' | 'contextFreeMerges' | 'embed' | 'vectorCache'> = {}) {
+    // Resolve tree arity safely: a saved view's arity wins; an existing tree with merges (l > 0) and no saved arity stays binary (2).
+    let savedArity: number | undefined;
+    if (saved.view !== undefined) {
+      try {
+        const parsed: unknown = JSON.parse(saved.view);
+        if (object(parsed) && typeof parsed.arity === 'number' && Number.isSafeInteger(parsed.arity) && parsed.arity >= 2) savedArity = parsed.arity;
+      } catch { /* handled by load() */ }
+    }
+    const requestedArity = extra.arity !== undefined && Number.isSafeInteger(extra.arity) && extra.arity >= 2 ? extra.arity : 2;
+    const hasSavedMerges = saved.tree.some(value => object(value) && typeof value.l === 'number' && value.l > 0);
+    this.arity = savedArity ?? (hasSavedMerges ? 2 : requestedArity);
+    this.contextFreeMerges = extra.contextFreeMerges ?? false;
+    this.embed = extra.embed;
+    this.vectorCache = extra.vectorCache;
+    this.chat = new Sawtooth(budget, budget / 2, part => this.node(part), this.arity);
+    this.compaction = new Sawtooth(budget / 4, budget / 8, part => this.node(part), this.arity);
     this.store = store;
     const log = saved.entries;
     const entries = log.every(isMessage) ? log.sort((a, b) => a.i - b.i) : undefined;
@@ -176,7 +220,7 @@ export class Memory {
     for (const { i, kind, date, receipt, origin } of entries) this.root.push({ i, kind, date, ...(receipt ? { receipt } : {}), ...(origin ? { origin } : {}) });
     for (const value of saved.tree) {
       const node = savedNode(value);
-      if (!node || node.l < 0 || node.i < 0 || end(node) > this.root.length) throw new Error('Invalid OptChat summary record.');
+      if (!node || node.l < 0 || node.i < 0 || partEnd(node, this.arity) > this.root.length) throw new Error('Invalid OptChat summary record.');
       this.tree.set(key(node), node);
     }
     for (const node of this.tree.values()) this.queueParent(node);
@@ -249,9 +293,9 @@ export class Memory {
     for (const value of saved) {
       const [l, i] = Array.isArray(value) ? value : [];
       const part = { l, i };
-      if (!Number.isSafeInteger(l) || !Number.isSafeInteger(i) || l < 0 || start(part) !== covered || end(part) > this.root.length || (l > 0 && !this.node(part)))
+      if (!Number.isSafeInteger(l) || !Number.isSafeInteger(i) || l < 0 || partStart(part, this.arity) !== covered || partEnd(part, this.arity) > this.root.length || (l > 0 && !this.node(part)))
         return;
-      parts.push(part); covered = end(part);
+      parts.push(part); covered = partEnd(part, this.arity);
     }
     return { parts, merging, covered };
   }
@@ -260,7 +304,8 @@ export class Memory {
   private save() {
     const failed = (error: unknown) => { this.warn(`Could not save the memory view: ${error instanceof Error ? error.message : String(error)}`); };
     const saved = ({ parts, merging }: Sawtooth) => ({ parts: parts.map(p => [p.l, p.i]), merging });
-    try { void this.enqueue(() => this.store.saveView(JSON.stringify({ ...saved(this.chat), compaction: saved(this.compaction) })), failed); }
+    const payload = { ...(this.arity !== 2 ? { arity: this.arity } : {}), ...saved(this.chat), compaction: saved(this.compaction) };
+    try { void this.enqueue(() => this.store.saveView(JSON.stringify(payload)), failed); }
     catch (error) { failed(error); }
   }
   private push(i: number) {
@@ -269,7 +314,7 @@ export class Memory {
     if (!this.node(part)) this.unbuilt.add(i);
   }
   get view(): readonly Part[] { return this.chat.parts; }
-  render() { return `${VIEW_OPEN}${this.view.map(p => `${start(p)}+${2 ** p.l}|${flat(this.line(p))}`).join('\n')}\n</chat>`; }
+  render() { return `${VIEW_OPEN}${this.view.map(p => `${partStart(p, this.arity)}+${this.arity ** p.l}|${flat(this.line(p))}`).join('\n')}\n</chat>`; }
   get ready() { return this.view.every(p => this.node(p)); }
   get pending() { return this.unbuilt.size; }
   get active() { return this.busy.size; }
@@ -309,19 +354,19 @@ export class Memory {
       const promise = this.build(part).catch(error => {
         if (this.stopped) return;
         this.lastError = error instanceof Error ? error.message : String(error);
-        if (!this.reported.has(id)) { this.reported.add(id); this.warn(`Compactor ${start(part)}+${2 ** part.l}: ${this.lastError}`); }
+        if (!this.reported.has(id)) { this.reported.add(id); this.warn(`Compactor ${partStart(part, this.arity)}+${this.arity ** part.l}: ${this.lastError}`); }
         this.retryAt.set(id, Date.now() + this.retryMs);
         if (!this.retryTimer) this.retryTimer = setTimeout(() => { this.retryTimer = undefined; this.schedule(); }, this.retryMs);
       // Schedule before telling waiters, so a turn never mistakes the gap before the next pump for a stall.
       }).finally(() => { this.busy.delete(id); this.schedule(); this.emit(); });
       this.busy.set(id, promise);
     };
-    // A message's node starts once fewer than `jobs` lines before it are unbuilt; a merge, once both halves are built. They start
+    // A message's node starts once fewer than `jobs` lines before it are unbuilt; a merge, once all `arity` children are built. They start
     // in the order of the context they end at, a merge first at a tie, as Unii's do (#194): messages first left the merges waiting
     // through a backlog, so the views ran over budget and changed at every node built, and compactions read about 60% from the cache.
     const ready: Part[] = [];
     for (const i of this.unbuilt) { if (ready.length === this.jobs) break; ready.push({ l: 0, i }); }
-    const at = (part: Part) => part.l ? end(part) : part.i;
+    const at = (part: Part) => part.l ? partEnd(part, this.arity) : part.i;
     for (const part of [...ready, ...this.merges.values()].sort((a, b) => at(a) - at(b) || b.l - a.l)) {
       if (this.busy.size >= this.jobs) return;
       run(part);
@@ -334,28 +379,30 @@ export class Memory {
   /** Nothing is being built, nothing more can start, and something failed: only a retry can make progress. */
   private get stalled() { return this.busy.size === 0 && !this.scheduled && this.retryAt.size > 0; }
   private async build(part: Part) {
+    const offsets = Array.from({ length: this.arity }, (_, k) => k);
     const source = part.l === 0 ? `${head(this.root[part.i])}: ${this.text(part.i)}`
-      : [0, 1].map(offset => this.line({ l: part.l - 1, i: 2 * part.i + offset })).join('\n');
-    const mergeSource = part.l > 0 ? [0, 1].map(offset => flat(this.line({ l: part.l - 1, i: 2 * part.i + offset }))).join('\n') : source;
+      : offsets.map(offset => this.line({ l: part.l - 1, i: this.arity * part.i + offset })).join('\n');
+    const mergeSource = part.l > 0 ? offsets.map(offset => flat(this.line({ l: part.l - 1, i: this.arity * part.i + offset }))).join('\n') : source;
     const call = part.l === 0 ? this.callOf(part.i) : undefined;
     // A failed image read fails the build, which is retried like any store error; an image never kept is skipped. A zoom's page
     // names images its message's own leaf already saw.
     const input = cap(mergeSource, SOURCE);
     // Only the images whose names the compactor gets: a huge message's cut middle sends neither.
-    const images = part.l === 0 && !this.copiesMemory(part.i) ? await namedImages(this.store, input) : [];
+    const images = part.l === 0 && !this.isMemoryCopy(part.i) ? await namedImages(this.store, input) : [];
     const short = bytes(source) <= NODE;
     let text = source;
-    const zoomReuse = part.l === 0 && !short && !images.length ? this.zoomSummary(part.i, call) : undefined;
-    if (zoomReuse !== undefined) text = zoomReuse;
+    const reuse = part.l === 0 && !short && !images.length ? (this.zoomSummary(part.i, call) ?? this.searchSummary(part.i, call)) : undefined;
+    if (reuse !== undefined) text = reuse;
     else if (!short || images.length) try {
-      text = (await this.compress({ context: this.compactionView(part), source: input, part, images,
-        historical: this.root.slice(start(part), end(part)).some(entry => !!entry.origin),
+      const context = part.l > 0 && this.contextFreeMerges ? '' : this.compactionView(part);
+      text = (await this.compress({ context, source: input, part, ...(this.arity !== 2 ? { arity: this.arity } : {}), images,
+        historical: this.root.slice(partStart(part, this.arity), partEnd(part, this.arity)).some(entry => !!entry.origin),
         ...(call !== undefined ? { call: { i: call, text: cap(`tool: ${this.text(call)}`, 4000) } } : {}) }, this.controller.signal)).trim();
       if (!text) throw new Refused('Compactor returned an empty summary.');
     } catch (error) {
       if (!(error instanceof Refused) || this.stopped) throw error;
       text = short ? source : cut(`${CLIPPED} ${flat(mergeSource)}`);
-      this.warn(`Compactor ${start(part)}+${2 ** part.l}: ${error.message} (kept its start instead)`);
+      this.warn(`Compactor ${partStart(part, this.arity)}+${this.arity ** part.l}: ${error.message} (kept its start instead)`);
     }
     if (this.stopped) return;
     const node = { ...part, text, size: lineBytes(text) };
@@ -383,13 +430,15 @@ export class Memory {
         } catch { /* fall back to body format */ }
       }
     }
-    // zoom(id, n) with n >= 2 returns exactly two sibling summary lines for id+n.
+    // zoom(id, n) with n >= arity returns `arity` sibling summary lines for id+n.
     const split = body.split('\n');
-    if (split.length === 2 && callN !== 1) {
-      const a = /^(\d+)\+(\d+)\|/.exec(split[0]), b = /^(\d+)\+(\d+)\|/.exec(split[1]);
-      if (a && b) {
-        const id1 = Number(a[1]), half = Number(a[2]), id2 = Number(b[1]), n2 = Number(b[2]), n = half * 2, l = Math.log2(n);
-        if (half >= 1 && n2 === half && id2 === id1 + half && Number.isInteger(l) && id1 % n === 0 && id1 + n <= i) {
+    if (split.length === this.arity && callN !== 1) {
+      const parsed = split.map(line => /^(\d+)\+(\d+)\|/.exec(line));
+      if (parsed.every(Boolean)) {
+        const id1 = Number(parsed[0]![1]), childSpan = Number(parsed[0]![2]);
+        const contiguous = parsed.every((m, k) => Number(m![2]) === childSpan && Number(m![1]) === id1 + k * childSpan);
+        const n = childSpan * this.arity, l = exactLog(n, this.arity);
+        if (childSpan >= 1 && contiguous && l >= 1 && id1 % n === 0 && id1 + n <= i) {
           const existing = this.summary({ l, i: id1 / n });
           if (existing !== undefined) return cut(`${head(this.root[i])}: zoom(${id1}+${n}) -> ${flat(existing)}`);
         }
@@ -405,6 +454,31 @@ export class Memory {
     const page = /\n\[showing characters (\d+-\d+ of \d+)(?:; next page: offset \d+)?\](?:\n\[note: [^\]]+\])?$/.exec(body);
     return cut(`${head(this.root[i])}: zoom(${id}+1${page ? `, chars ${page[1]}` : ''}) -> ${flat(existing)}`);
   }
+  /** Summarize a logged search result deterministically without invoking the compactor LLM, since search only copies memory. */
+  private searchSummary(i: number, call?: number): string | undefined {
+    if (this.root[i].kind !== 'echo') return undefined;
+    const raw = this.text(i);
+    if (!raw.startsWith('search: ')) return undefined;
+    const body = raw.slice('search: '.length);
+    const firstLine = body.split('\n', 1)[0]?.trim() ?? '';
+    let queryLabel = '';
+    if (call !== undefined) {
+      const callText = this.text(call);
+      if (callText.startsWith('search ')) {
+        try {
+          const parsed: unknown = JSON.parse(callText.slice('search '.length));
+          if (object(parsed) && typeof parsed.text === 'string') {
+            const role = typeof parsed.role === 'string' && parsed.role !== 'all' ? `, role=${parsed.role}` : '';
+            queryLabel = `(${JSON.stringify(parsed.text)}${role}) `;
+          }
+        } catch { /* fall back to header */ }
+      }
+    }
+    // Collect top hit message IDs shown on this page for cheap traceability without copying hit bodies.
+    const hitIds = body.split('\n').slice(1).map(l => /^(\d+)\b/.exec(l)?.[1]).filter((x): x is string => !!x).slice(0, 12);
+    const idsText = hitIds.length ? ` [ids: ${hitIds.join(',')}]` : '';
+    return cut(`${head(this.root[i])}: search${queryLabel}-> ${flat(firstLine)}${idsText}`);
+  }
   /** The tool call a result answers: a run of calls is followed by their results in the same order. A result that doesn't
    * start with the call's tool name (an `Agent error`, an odd import) has none. */
   private callOf(i: number) {
@@ -419,13 +493,19 @@ export class Memory {
   /** The compactions' view up to the node. A line still being built shows as a placeholder instead of ending the view: an A/B on
    * real turns (#101) found that cutting there also hid the built lines after it, such as an echo's own tool call. */
   private compactionView(part: Part) {
-    const boundary = part.l === 0 ? start(part) : end(part), lines: string[] = [];
-    for (const p of this.compaction.parts) { if (end(p) > boundary) break; lines.push(`${start(p)}+${2 ** p.l}|${flat(this.line(p))}`); }
+    const boundary = part.l === 0 ? partStart(part, this.arity) : partEnd(part, this.arity), lines: string[] = [];
+    for (const p of this.compaction.parts) { if (partEnd(p, this.arity) > boundary) break; lines.push(`${partStart(p, this.arity)}+${this.arity ** p.l}|${flat(this.line(p))}`); }
     return `${VIEW_OPEN}${lines.join('\n')}\n</chat>`;
   }
   private queueParent({ l, i }: Part) {
-    const parent = { l: l + 1, i: Math.floor(i / 2) };
-    if (!this.node(parent) && this.node({ l, i: i % 2 ? i - 1 : i + 1 })) this.merges.set(key(parent), parent);
+    const parentI = Math.floor(i / this.arity);
+    const parent = { l: l + 1, i: parentI };
+    if (this.node(parent)) return;
+    const base = parentI * this.arity;
+    for (let k = 0; k < this.arity; k++) {
+      if (!this.node({ l, i: base + k })) return;
+    }
+    this.merges.set(key(parent), parent);
   }
   /** A 'turn' waits until every part of the view is built, or until everything pending has failed: it then goes on with placeholders
    * for the missing lines, `lastError` says why, and the failed nodes are still retried in the background. 'tree' waits for every
@@ -447,14 +527,15 @@ export class Memory {
   }
   private expectedNodes() {
     let count = 0;
-    for (let n = this.root.length; n > 0; n = Math.floor(n / 2)) count += n;
+    for (let n = this.root.length; n > 0; n = Math.floor(n / this.arity)) count += n;
     return count;
   }
   /** n = 1 gives the message whole, or, when it is longer than `limit` or `offset` is given, the page of up to `limit` characters from `offset`.
    * Paging a message that fits in one page is allowed, but the page says so. */
   zoom(id: number, n: number, offset?: number, limit?: number) {
-    if (!Number.isSafeInteger(id) || id < 0 || !Number.isSafeInteger(n) || n < 1 || !Number.isInteger(Math.log2(n)) || id % n || id + n > this.root.length)
-      throw new Error(`No line ${id}+${n}: n is a power of 2, id a multiple of n. The tree's roots: ${this.roots() || 'none, the chat is empty'}.`);
+    const level = exactLog(n, this.arity);
+    if (!Number.isSafeInteger(id) || id < 0 || level < 0 || id % n || id + n > this.root.length)
+      throw new Error(`No line ${id}+${n}: n is a power of ${this.arity}, id a multiple of n. The tree's roots: ${this.roots() || 'none, the chat is empty'}.`);
     if (n === 1) {
       const line = head(this.root[id]), text = this.text(id), page = Math.min(limit ?? PAGE, PAGE);
       if (!Number.isSafeInteger(page) || page < 1) throw new Error('limit must be a positive integer.');
@@ -470,18 +551,21 @@ export class Memory {
       return `${id}+1|${line}: ${text.slice(from, to)}\n[showing characters ${from}-${to} of ${text.length}${to < text.length ? `; next page: offset ${to}` : ''}]${hint}`;
     }
     if (offset !== undefined) throw new Error('offset and limit page one message: use them with n = 1.');
-    const l = Math.log2(n) - 1, i = 2 * id / n;
-    // A half not built yet shows as in the view, so the other half still comes back.
-    return [0, 1].map(offset => {
-      const part = { l, i: i + offset };
-      return `${start(part)}+${2 ** l}|${flat(this.line(part))}`;
+    const l = level - 1, base = (id / n) * this.arity;
+    // A child not built yet shows as in the view, so the other children still come back.
+    return Array.from({ length: this.arity }, (_, k) => {
+      const part = { l, i: base + k };
+      return `${partStart(part, this.arity)}+${this.arity ** l}|${flat(this.line(part))}`;
     }).join('\n');
   }
-  /** The largest whole lines covering the chat, oldest first: one per power of two in the message count. */
+  /** The largest whole lines covering the chat, oldest first: greedy decomposition into powers of `arity`. */
   private roots() {
     const lines: string[] = [];
-    for (let id = 0, n = 2 ** Math.floor(Math.log2(this.root.length || 1)); n >= 1; n /= 2)
-      if (id + n <= this.root.length) { lines.push(`${id}+${n}`); id += n; }
+    let maxSpan = 1;
+    while (maxSpan * this.arity <= this.root.length) maxSpan *= this.arity;
+    for (let id = 0, n = maxSpan; n >= 1; n = Math.floor(n / this.arity)) {
+      while (id + n <= this.root.length) { lines.push(`${id}+${n}`); id += n; }
+    }
     return lines.join(', ');
   }
   /** Original messages containing `text`, ignoring case, newest first, older than message `before`. Never summaries,
@@ -489,13 +573,13 @@ export class Memory {
   search(text: string, before = this.root.length) {
     const needle = text.toLowerCase(), hits: Message[] = [];
     for (let i = Math.min(before, this.root.length) - 1; i >= 0; i--) {
-      if (this.copiesMemory(i)) continue;
+      if (this.isMemoryCopy(i)) continue;
       if (this.text(i).toLowerCase().includes(needle)) hits.push(this.root[i]);
     }
     return hits;
   }
   /** A logged zoom or search call or result, which only copies memory. */
-  private copiesMemory(i: number) {
+  isMemoryCopy(i: number) {
     const { kind } = this.root[i];
     return (kind === 'tool' || kind === 'echo') && /^(zoom|search)[ :]/.test(this.text(i));
   }
@@ -510,8 +594,17 @@ export class Memory {
 }
 
 /** `jobs`: summaries built at once (8). `retryMs`: how long a failed summary waits before it is tried again. */
-export interface MemoryOptions { warn?: (s: string) => void; budget?: number; jobs?: number; retryMs?: number }
+export interface MemoryOptions {
+  warn?: (s: string) => void;
+  budget?: number;
+  jobs?: number;
+  retryMs?: number;
+  arity?: number;
+  contextFreeMerges?: boolean;
+  embed?: Embedder;
+  vectorCache?: VectorCache;
+}
 /** Loads a store and opens its memory. */
-export async function openMemory(store: Store, compress: Compressor, { warn, budget, jobs, retryMs }: MemoryOptions = {}) {
-  return new Memory({ store, saved: await store.load() }, compress, warn, budget, jobs, retryMs);
+export async function openMemory(store: Store, compress: Compressor, { warn, budget, jobs, retryMs, arity, contextFreeMerges, embed, vectorCache }: MemoryOptions = {}) {
+  return new Memory({ store, saved: await store.load() }, compress, warn, budget, jobs, retryMs, { arity, contextFreeMerges, embed, vectorCache });
 }

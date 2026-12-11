@@ -102,7 +102,7 @@ function finished(dir: string) {
 export type ImportStatus = { state: 'idle'; last?: ReturnType<typeof finished> }
   | ({ state: Saved['state']; mode: ImportMode; created: string; added: number; skipped: number; model?: ModelChoice } & ImportProgress);
 export async function runImport(dir: string, compress: Compressor, signal: AbortSignal, jobs = DEFAULT_SETTINGS.jobs,
-  progress: (state: ImportProgress) => void = () => {}): Promise<ImportJob> {
+  progress: (state: ImportProgress) => void = () => {}, options: { arity?: number; contextFreeMerges?: boolean } = {}): Promise<ImportJob> {
   const job = pendingImport(dir); if (!job) throw new Error('No pending import.');
   const path = generationPath(dir, job.target);
   const finish = () => { rmSync(join(path, STAGED), { force: true }); rmSync(pendingFile(dir)); rmSync(statusFile(dir), { force: true }); };
@@ -126,7 +126,7 @@ export async function runImport(dir: string, compress: Compressor, signal: Abort
     // Every line must parse, and the plan must be whole and in order, so a damaged plan is refused before anything is written.
     if (!plan.every(isEntry) || plan.length !== job.total || plan.some((e, i) => e.i !== i)) throw new Error('Import staging data is invalid; original memory remains intact.');
     timer = setInterval(report, 500);
-    await build({ entry: i => plan[i], total: job.total, open: async () => { memory = await Memory.open(path, compress, { warn: () => {}, jobs }); report(); return memory; }, activate: () => {
+    await build({ entry: i => plan[i], total: job.total, open: async () => { memory = await Memory.open(path, compress, { warn: () => {}, jobs, ...options }); report(); return memory; }, activate: () => {
       atomicWrite(join(dir, 'imports', `${job.id}.json`), JSON.stringify({ ...job, completed: new Date().toISOString() }, null, 2));
       atomicWrite(join(dir, ACTIVE_MEMORY), JSON.stringify(job.target));
     } }, signal);

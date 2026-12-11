@@ -16,6 +16,15 @@ export function splitView(text: string, lines = 4) {
   return pieces;
 }
 
+const UNBUILT_LINE = /^\d+\+\d+\|\(not summarized yet: zoom it\)$/m;
+
+/** Index of the last fully built, complete view block before the trailing partial block or any unbuilt placeholder.
+ * Placing cache marks here keeps parallel compactions sharing one immutable built prefix while still sending later lines. */
+export function lastStablePiece(pieces: readonly string[]) {
+  const firstUnbuilt = pieces.findIndex(piece => UNBUILT_LINE.test(piece));
+  return (firstUnbuilt < 0 ? pieces.length - 1 : firstUnbuilt) - 1;
+}
+
 /** Gemini APIs that use implicit prefix caching and benefit from immutable view steps. */
 const GEMINI_APIS = new Set(['google-interactions', 'google-generative-ai', 'google-vertex']);
 export const isGeminiApi = (api: string | undefined) => api !== undefined && GEMINI_APIS.has(api);
@@ -40,18 +49,18 @@ export function cacheGeminiPayload(payload: unknown, lines = GEMINI_BLOCK_LINES)
       if (at < 0) continue;
       const text: string = step.content[at].text, close = text.indexOf('\n</chat>');
       if (close < 0) return payload; // Already split or incomplete view: leave idempotent.
-      const end = close + '\n</chat>'.length, pieces = splitView(text.slice(VIEW_OPEN.length, end), lines);
+      const end = close + '\n</chat>'.length, pieces = splitView(text.slice(VIEW_OPEN.length, end), lines), stable = lastStablePiece(pieces);
       const after = end < text.length ? [{ type: 'text', text: text.slice(end) }] : [];
       const headParts = step.content.slice(0, at), tailParts = step.content.slice(at + 1);
       const steps: Array<{ type: string; content: unknown[]; [key: string]: unknown }> = [
         { type: 'user_input', content: [...headParts, { type: 'text', text: VIEW_OPEN }] },
         { type: 'model_output', content: [{ type: 'text', text: GEMINI_CHUNK_ACK }] },
       ];
-      for (let j = 0; j < pieces.length - 1; j++) {
+      for (let j = 0; j <= stable; j++) {
         steps.push({ type: 'user_input', content: [{ type: 'text', text: pieces[j] }] });
         steps.push({ type: 'model_output', content: [{ type: 'text', text: GEMINI_CHUNK_ACK }] });
       }
-      steps.push({ ...step, type: 'user_input', content: [{ type: 'text', text: pieces.at(-1)! }, ...after, ...tailParts] });
+      steps.push({ ...step, type: 'user_input', content: [{ type: 'text', text: pieces.slice(stable + 1).join('') }, ...after, ...tailParts] });
       payload.input.splice(s, 1, ...steps);
       return payload;
     }
@@ -65,18 +74,18 @@ export function cacheGeminiPayload(payload: unknown, lines = GEMINI_BLOCK_LINES)
       if (at < 0) continue;
       const text: string = entry.parts[at].text, close = text.indexOf('\n</chat>');
       if (close < 0) return payload;
-      const end = close + '\n</chat>'.length, pieces = splitView(text.slice(VIEW_OPEN.length, end), lines);
+      const end = close + '\n</chat>'.length, pieces = splitView(text.slice(VIEW_OPEN.length, end), lines), stable = lastStablePiece(pieces);
       const after = end < text.length ? [{ text: text.slice(end) }] : [];
       const headParts = entry.parts.slice(0, at), tailParts = entry.parts.slice(at + 1);
       const entries: Array<{ role: string; parts: unknown[]; [key: string]: unknown }> = [
         { role: 'user', parts: [...headParts, { text: VIEW_OPEN }] },
         { role: 'model', parts: [{ text: GEMINI_CHUNK_ACK }] },
       ];
-      for (let j = 0; j < pieces.length - 1; j++) {
+      for (let j = 0; j <= stable; j++) {
         entries.push({ role: 'user', parts: [{ text: pieces[j] }] });
         entries.push({ role: 'model', parts: [{ text: GEMINI_CHUNK_ACK }] });
       }
-      entries.push({ ...entry, role: 'user', parts: [{ text: pieces.at(-1)! }, ...after, ...tailParts] });
+      entries.push({ ...entry, role: 'user', parts: [{ text: pieces.slice(stable + 1).join('') }, ...after, ...tailParts] });
       payload.contents.splice(c, 1, ...entries);
       return payload;
     }
@@ -109,6 +118,8 @@ export interface CacheOptions {
    * text. A last block that does not start with the string is marked at its end. Off by default, because with the end's mark it
    * takes one of the view's (see MARKS). */
   system?: boolean | string;
+  /** Optional Anthropic ephemeral cache TTL ('5m' or '1h'). Omitted uses Anthropic's default 5m TTL. */
+  ttl?: '5m' | '1h';
 }
 
 /** The status line's own message, in Pi's context and in Anthropic's payload alike. */
@@ -124,8 +135,9 @@ function lastBlock(message: Record<string, unknown>) {
  * and pays only for the lines after it. The end mark sits on the last block itself rather than as top-level automatic caching:
  * a proxy or setting that gives block marks a 1h TTL makes Anthropic refuse a top-level mark, whose TTL defaults to 5m, on the
  * same block ("Top-level cache_control has ttl='5m' but the target block already has cache_control with ttl='1h'"). */
-export function cachePayload(payload: unknown, { end: markEnd = true, system = false }: CacheOptions = {}): unknown {
+export function cachePayload(payload: unknown, { end: markEnd = true, system = false, ttl }: CacheOptions = {}): unknown {
   if (!record(payload) || !Array.isArray(payload.messages)) return payload;
+  const mark = ttl ? { type: 'ephemeral', ttl } : { type: 'ephemeral' };
   const messages = payload.messages;
   let prompt: Record<string, unknown> | undefined;
   const view = new Set<unknown>();
@@ -138,8 +150,9 @@ export function cachePayload(payload: unknown, { end: markEnd = true, system = f
     // first one before </chat> ends the view; that text goes in its own block, so the view's marks fall on lines its siblings share and
     // they can read one another's entry.
     const text: string = message.content[at].text, close = text.indexOf('\n</chat>'), end = close < 0 ? text.length : close + '\n</chat>'.length;
-    const pieces = splitView(text.slice(0, end)), marked = new Set(MARKS.slice(0, LIMIT - Number(markEnd) - (prompt ? 1 : 0)).map(back => pieces.length - 2 - back));
-    const blocks = pieces.map((text, j) => ({ type: 'text', text, ...(marked.has(j) ? { cache_control: { type: 'ephemeral' } } : {}) }));
+    const pieces = splitView(text.slice(0, end)), stable = lastStablePiece(pieces);
+    const marked = new Set(stable < 0 ? [] : MARKS.slice(0, LIMIT - Number(markEnd) - (prompt ? 1 : 0)).map(back => stable - back));
+    const blocks = pieces.map((text, j) => ({ type: 'text', text, ...(marked.has(j) ? { cache_control: { ...mark } } : {}) }));
     message.content.splice(at, 1, ...blocks, ...(end < text.length ? [{ type: 'text', text: text.slice(end) }] : []));
     for (const block of blocks) view.add(block);
     break;
@@ -149,7 +162,7 @@ export function cachePayload(payload: unknown, { end: markEnd = true, system = f
   for (const section of [payload.system, payload.tools]) {
     if (Array.isArray(section)) for (const item of section) if (record(item)) delete item.cache_control;
   }
-  if (prompt) prompt.cache_control = { type: 'ephemeral' };
+  if (prompt) prompt.cache_control = { ...mark };
   for (const message of messages) {
     if (!record(message)) continue;
     delete message.cache_control;
@@ -160,7 +173,7 @@ export function cachePayload(payload: unknown, { end: markEnd = true, system = f
   const [before, last] = messages.filter(message => !record(message) || message.role !== 'system').slice(-2);
   const turn = isAtWork(last) && record(before) && before.role === 'user' ? lastBlock(before) : undefined;
   const end = markEnd ? turn ?? endBlock(messages) : undefined;
-  if (end) end.cache_control = { type: 'ephemeral' };
+  if (end) end.cache_control = { ...mark };
   return payload;
 }
 

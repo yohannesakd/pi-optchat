@@ -1,12 +1,47 @@
 import type { Api, AssistantMessage, Message, Model, Models, SimpleStreamOptions } from '@earendil-works/pi-ai';
-import { COMPACT, compaction, IMPORT_GUIDANCE, tooLong } from './prompts.ts';
+import { COMPACT, COMPACT_MERGE, compaction, IMPORT_GUIDANCE, tooLong } from './prompts.ts';
 import { bytes, cut, isView, NODE, Refused, VIEW_OPEN, type Compressor } from './memory.ts';
-import { cachePayloadFor, GEMINI_BLOCK_LINES, isGeminiApi, splitView } from './cache.ts';
+import { cachePayloadFor, GEMINI_BLOCK_LINES, isGeminiApi, lastStablePiece, splitView } from './cache.ts';
 import { ref } from './images.ts';
 
 /** The longest line kept without asking again, unless the host sets its own (Pi's "Summary size tolerance"). */
 export const ACCEPTED_BYTES = NODE * 1.25;
 const WARM_MS = 4 * 60_000; // Anthropic's short cache lives 5 minutes from its last use.
+/** Upper bound on a single header-driven pacing pause so an anomalous reset header never stalls compaction. */
+const MAX_PACE_MS = 15_000;
+
+/** Parses provider rate-limit headers into a pacing deadline (epoch ms) when headroom is nearly exhausted. */
+export function parseQuotaPaceUntil(headers: Record<string, string>, now = Date.now()): number | undefined {
+  const get = (name: string) => {
+    for (const [k, v] of Object.entries(headers)) if (k.toLowerCase() === name) return v;
+    return undefined;
+  };
+  const retryAfter = get('retry-after');
+  if (retryAfter) {
+    const secs = Number(retryAfter);
+    if (Number.isFinite(secs) && secs > 0) return now + Math.min(secs * 1000, MAX_PACE_MS);
+    const at = Date.parse(retryAfter);
+    if (Number.isFinite(at) && at > now) return Math.min(at, now + MAX_PACE_MS);
+  }
+  const reqRem = Number(get('anthropic-ratelimit-requests-remaining') ?? get('x-ratelimit-remaining-requests'));
+  const tokRem = Number(get('anthropic-ratelimit-tokens-remaining') ?? get('x-ratelimit-remaining-tokens'));
+  const lowReq = Number.isFinite(reqRem) && reqRem <= 2;
+  const lowTok = Number.isFinite(tokRem) && tokRem < 4000;
+  if (!lowReq && !lowTok) return undefined;
+  const resetStr = lowReq
+    ? (get('anthropic-ratelimit-requests-reset') ?? get('x-ratelimit-reset-requests'))
+    : (get('anthropic-ratelimit-tokens-reset') ?? get('x-ratelimit-reset-tokens'));
+  if (resetStr) {
+    const at = Date.parse(resetStr);
+    if (Number.isFinite(at) && at > now) return Math.min(at, now + MAX_PACE_MS);
+    const dur = /^(\d+(?:\.\d+)?)(ms|s)?$/i.exec(resetStr.trim());
+    if (dur) {
+      const ms = Number(dur[1]) * (dur[2]?.toLowerCase() === 'ms' ? 1 : 1000);
+      if (ms > 0) return now + Math.min(ms, MAX_PACE_MS);
+    }
+  }
+  return now + 1000;
+}
 
 /** Parallel calls can't read a cache entry that isn't written yet, so one call primes a cold prefix and the rest wait until it answers.
  * Parallel compactions end their views at different messages, so a call also waits for a primer of a shorter prefix of its own view. */
@@ -73,37 +108,47 @@ export interface CompressorOptions {
 
 /** Builds summary lines with the model `model` resolves. The model is asked for 512 bytes. */
 export function createCompressor({ model: resolve, retryable, onUsage = () => {}, onHeaders, accepted = () => ACCEPTED_BYTES, retryDelays,
-  system = COMPACT }: CompressorOptions): Compressor {
+  system }: CompressorOptions): Compressor {
   const gate = primeFirst();
+  let paceUntil = 0;
   return async (input, signal) => {
     const { model, reasoning: thinking, stream: streamSimple } = resolve();
     // A model without image input gets none, and a short message it can't see more of stays its own line, word for word.
     const short = bytes(input.source) <= NODE;
     let images = model.input.includes('image') ? input.images : [];
     if (short && !images.length) return input.source;
+    const contextFree = !input.context;
+    const systemPrompt = system ?? (contextFree && input.part.l > 0 ? COMPACT_MERGE : COMPACT);
     // The images go after the task, so the view stays the cached prefix its sibling compactions share; each follows its name.
     const task = (): Message => ({ role: 'user', timestamp: Date.now(), content: [
-      // OpenAI joins text blocks with nothing between them, so the task starts its own paragraph after the view.
-      { type: 'text', text: input.context },
-      { type: 'text', text: `\n\n${input.historical ? IMPORT_GUIDANCE + '\n\n' : ''}${compaction({ ...input, images })}` },
+      ...(contextFree ? [] : [{ type: 'text' as const, text: input.context }]),
+      // OpenAI joins text blocks with nothing between them, so when <chat> precedes it the task starts its own paragraph.
+      { type: 'text', text: `${contextFree ? '' : '\n\n'}${input.historical ? IMPORT_GUIDANCE + '\n\n' : ''}${compaction({ ...input, images })}` },
       ...images.flatMap(({ name, image }) => [{ type: 'text' as const, text: `\n${ref(name)}` }, image])] });
     let messages: Message[] = [task()];
     const gemini = isGeminiApi(model.api);
-    const prefix = gemini && isView(input.context)
-      ? `${model.provider}/${model.id}/${thinking ?? 'off'}\n${VIEW_OPEN}${splitView(input.context.slice(VIEW_OPEN.length), GEMINI_BLOCK_LINES).slice(0, -1).join('')}`
-      : model.api === 'anthropic-messages'
-        ? (() => { const view = splitView(input.context, 4); return view.length > 1 ? `${model.provider}/${model.id}/${thinking ?? 'off'}\n${view.slice(0, -1).join('')}` : undefined; })()
-        : undefined;
+    const prefix = contextFree ? undefined
+      : gemini && isView(input.context)
+        ? (() => { const view = splitView(input.context.slice(VIEW_OPEN.length), GEMINI_BLOCK_LINES), stable = lastStablePiece(view); return stable >= 0 ? `${model.provider}/${model.id}/${thinking ?? 'off'}\n${VIEW_OPEN}${view.slice(0, stable + 1).join('')}` : undefined; })()
+        : model.api === 'anthropic-messages'
+          ? (() => { const view = splitView(input.context, 4), stable = lastStablePiece(view); return stable >= 0 ? `${model.provider}/${model.id}/${thinking ?? 'off'}\n${view.slice(0, stable + 1).join('')}` : undefined; })()
+          : undefined;
     const tries: string[] = [];
     const ask = async () => {
+      const waitMs = paceUntil - Date.now();
+      if (waitMs > 0) await sleep(waitMs, signal);
       const warmed = prefix ? await gate(prefix, signal) : () => {};
       try {
-        const stream = streamSimple(model, { systemPrompt: system, messages }, {
+        const stream = streamSimple(model, { systemPrompt, messages }, {
           // A shared session id is the OpenAI prompt-cache key; SSE because over a websocket Codex would chain unrelated parallel calls on one cached connection.
           sessionId: 'optchat-compactor', transport: 'sse',
-          reasoning: thinking, signal, cacheRetention: 'short',
-          onPayload: payload => cachePayloadFor(model.api, payload, { end: false, system: true }),
-          onResponse: response => onHeaders?.(response.headers),
+          reasoning: thinking, signal, cacheRetention: contextFree ? 'none' : 'short',
+          onPayload: contextFree ? undefined : payload => cachePayloadFor(model.api, payload, { end: false, system: true }),
+          onResponse: response => {
+            const nextPace = parseQuotaPaceUntil(response.headers);
+            if (nextPace && nextPace > paceUntil) paceUntil = nextPace;
+            onHeaders?.(response.headers);
+          },
         });
         // The cache entry is usable once the model starts answering.
         for await (const event of stream) if (event.type !== 'start') { warmed(event.type !== 'error'); break; }
