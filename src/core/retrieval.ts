@@ -391,12 +391,19 @@ export class RetrievalIndex {
     });
   }
 
-  private evidence(tokens: string[]) {
+  private evidence(question: string) {
+    const tokens = tokenize(question);
     const report = this.reportHit(tokens);
-    if (report) return [report];
     const names = identifiers(tokens);
-    if (!names.length) return this.fullIdx.search(tokens, 2);
-    const candidates = this.fullIdx.search(tokens, candidateDepth);
+    if (report && names.length) return [report];
+    // A previous copy of this question supplies no evidence, even if its answer format differs.
+    const normalized = question.trim().toLowerCase();
+    const candidates = this.fullIdx.search(tokens, candidateDepth).filter(({ id }) =>
+      this.memory.root[id].kind !== 'user' || this.memory.text(id).split(/[?？]/, 1)[0].trim().toLowerCase() !== normalized);
+    if (!names.length) {
+      // A project word alone may also occur in an unrelated tool result.
+      return report ? [report, ...candidates.filter(hit => hit.id !== report.id).slice(0, 1)] : candidates.slice(0, 2);
+    }
     const matches = candidates.filter(({ id }) => {
       const terms = new Set(tokenize(this.memory.text(id)));
       return names.every(t => terms.has(t));
@@ -421,7 +428,7 @@ export class RetrievalIndex {
     if (!question?.toLowerCase().match(/[a-z0-9]+/g)?.some(term => term.length > 1 && !STOPWORDS.has(term))) return '';
     this.sync();
     // In the folded coding replay the first hit identified the event and the second supplied the measurement.
-    const hits = this.evidence(tokenize(question));
+    const hits = this.evidence(question);
     const passages = hits.flatMap(({ id }) => {
       if (view.includes(`\n${id}+1=`)) return [];
       const entry = this.memory.root[id];

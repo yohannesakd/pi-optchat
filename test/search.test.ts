@@ -180,3 +180,18 @@ test('report queries recover the original tool output despite later questions an
     assert.equal(memory.retrieval.search(question, { before: 1 })[0].entry.i, 0);
   } finally { await memory.close(); removeDir(dir); }
 });
+
+test('repeated correction questions and incidental report mentions leave room for answers', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oc-correction-'));
+  const memory = new Memory(dir, async () => 'talk: summary');
+  try {
+    const question = 'Who took over after the correction for panel8?';
+    memory.append('user', 'Correction for panel8. Reviewer John takes over.');
+    for (let i = 0; i < 12; i++) memory.append('user', question);
+    memory.append('talk', 'The calendar build report said tablet failed.');
+    memory.append('echo', 'build: calendar cancelled');
+    const view = '<chat>\n0+15|summary\n</chat>';
+    assert.match(memory.retrieval.questionPassage(view, question), /John/);
+    assert.match(memory.retrieval.questionPassage(view, 'What did the build report say about calendar?'), /tablet failed/);
+  } finally { await memory.close(); removeDir(dir); }
+});
