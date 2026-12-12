@@ -1,10 +1,11 @@
-// Explicit opt-in. Exercises the Pi subscription and writes only synthetic memory to a temporary profile.
+// Explicit opt-in. Exercises the Pi subscription and sends synthetic or explicitly supplied records to Codex.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager, getAgentDir } from '@earendil-works/pi-coding-agent';
+import { readCodingReplay } from './coding-replay.ts';
 import { createCodexProfile, provider, model } from '../examples/codex-profile.ts';
 import { createCompressor } from '../src/compactor.ts';
 import optchat from '../src/index.ts';
@@ -28,18 +29,26 @@ async function benchmark() {
   const astra = runtime.getModel(provider, model);
   assert.ok(astra, 'Missing Astra 6.3 in examples/codex.json');
   assert.ok(runtime.isUsingOAuth(provider), 'Log in to OpenAI Codex with Pi first.');
-  const rate = astra.cost;
+
   createCodexProfile('bench');
   const dir = profilePath('bench'), config = loadConfig(dir);
   assert.deepEqual(config.main, { provider, model, thinking: 'medium' });
-  assert.deepEqual(config.compactor, { provider, model, thinking: 'low' });
-  assert.equal(config.codexFastCompaction, true);
+  assert.deepEqual(config.compactor, { provider, model: 'gpt-6-luna', thinking: 'low' });
+  assert.ok(runtime.getModel(provider, config.compactor.model), 'Luna unavailable');
+  assert.equal(config.codexFastCompaction, false);
   assert.equal(config.treeArity, 8);
   assert.equal(config.contextFreeMerges, true);
   const mode = process.argv[2] ?? 'standard';
-  assert.ok(['standard', 'baseline', 'long'].includes(mode), 'Expected standard, baseline or long');
-  if (mode === 'baseline') {
-    config.contextFreeMerges = false;
+  assert.ok(['standard', 'baseline', 'long', 'replay'].includes(mode), 'Expected standard, baseline, long or replay');
+  if (mode === 'replay' && !process.argv[3]) throw new Error('Supply a pre-redacted replay JSON file.');
+  const replay = mode === 'replay' ? readCodingReplay(process.argv[3]) : undefined;
+  const fold = !!replay && process.argv[4] === '--fold';
+  // Stress recall by seeding with one eighth of the normal view, then reopen in regular Pi.
+  const budget = fold ? VIEW / 8 : VIEW;
+  if (!replay) {
+    // Match the original guided workload. Only the unguided replay needs search.
+    config.memorySearch = false;
+    config.contextFreeMerges = mode !== 'baseline';
     saveConfig(dir, config);
   }
   console.log({ mode, main: config.main, compactor: config.compactor, fast: config.codexFastCompaction });
@@ -52,21 +61,19 @@ async function benchmark() {
   const memory = await Memory.open(dir, (input, signal) => {
     if (input.part.l === 0) leaves++;
     return compress(input, signal);
-  }, { arity: config.treeArity, jobs: config.jobs, contextFreeMerges: () => config.contextFreeMerges, warn: e => errors.push(e) });
-  const references = Array.from({ length: mode === 'long' ? 384 : 320 }, (_, i) => createHash('sha256').update(`release-${i}`).digest('hex').slice(0, 12));
-  const records = references.map((reference, i) =>
-    `Migration ${i} for shard ${i % 23}. Release reference ${reference}. ` +
-    Array.from({ length: mode === 'long' && i % 40 === 0 ? 300 : 5 }, (_, j) => `Batch ${j} processed ${(i+1)*(j+3)} rows in ${i+j+2} ms with ${i%7} skipped duplicates.`).join(' '));
+  }, { budget, arity: config.treeArity, jobs: config.jobs, contextFreeMerges: () => config.contextFreeMerges, warn: e => errors.push(e) });
+  const { records, probes } = replay ?? synthetic(mode);
   try {
-    for (const line of records) memory.append('user', line);
+    for (const row of records) memory.append(row.kind, row.text);
     await memory.settle(AbortSignal.timeout(300000), 'tree');
     assert.equal(errors.length, 0, errors.join('\n'));
-    const bytes = Buffer.byteLength(records.join(''));
+    const bytes = records.reduce((n, row) => n + Buffer.byteLength(row.text), 0);
     const folded = memory.view.some(part => part.l > 0);
-    console.log({ bytes, leaves, folded, seedCalls: ledger.entries.length });
+    console.log({ bytes, budget, leaves, folded, seedCalls: ledger.entries.length });
+    if (fold) assert.ok(folded, 'Supply more records to exercise view folding');
     if (mode === 'long') {
       assert.ok(bytes > 2 * VIEW);
-      assert.equal(leaves, records.filter(line => Buffer.byteLength(line) > NODE).length);
+      assert.equal(leaves, records.filter(row => Buffer.byteLength(row.text) > NODE).length);
       assert.ok(leaves > 0 && folded);
     }
   } finally { await memory.close(); }
@@ -77,35 +84,34 @@ async function benchmark() {
   const manager = SessionManager.inMemory();
   manager.appendCustomEntry('optchat.profile', { name: 'bench' });
   const { session } = await createAgentSession({ cwd: home, modelRuntime: runtime, model: astra, thinkingLevel: 'medium',
-    resourceLoader: loader, settingsManager, sessionManager: manager, tools: ['zoom'] });
-  const probes = mode === 'long' ? records.flatMap((line, i) => Buffer.byteLength(line) > NODE ? [i] : [])
-    : Array.from({ length: mode === 'baseline' ? 40 : 96 }, (_, i) => (i * 137 + 3) % records.length);
+    resourceLoader: loader, settingsManager, sessionManager: manager, tools: replay ? ['zoom', 'search'] : ['zoom'] });
   let correct = 0, retries = 0;
+  const misses: number[] = [];
   session.subscribe(event => { if (event.type === 'auto_retry_start') retries++; });
 
   function report(label: string, rows: UsageEntry[]) {
-    let input = 0, cached = 0, output = 0, requestedUsd = 0, ledgerUsd = 0;
-    for (const { usage: u, role } of rows) {
+    let input = 0, cached = 0, output = 0, ledgerUsd = 0;
+    for (const { usage: u } of rows) {
       input += u.input + u.cacheRead + u.cacheWrite;
       cached += u.cacheRead;
       output += u.output;
-      // API equivalent at requested tiers. Subscription usage does not establish a billed price.
       ledgerUsd += u.cost.total;
-      requestedUsd += (rate.input * u.input + rate.cacheRead * u.cacheRead + rate.cacheWrite * u.cacheWrite + rate.output * u.output) * (role === 'compactor' && config.codexFastCompaction ? 2 : 1) / 1e6;
     }
-    console.log({ label, calls: rows.length, input, cached, output, percent: 100 * cached / input, ledgerUsd, requestedUsd });
-    return cached/input;
+    const share = input ? cached / input : 0;
+    console.log({ label, calls: rows.length, input, cached, output, percent: 100 * share, ledgerUsd });
+    return share;
   }
   try {
     await session.bindExtensions({ onError: e => errors.push(e.error) });
     assert.equal(session.thinkingLevel, 'medium');
-    for (const i of probes) {
-      await session.prompt(`Give only the release reference for migration ${i}. Use zoom on message ${i} if needed.`);
+    for (const [i, probe] of probes.entries()) {
+      await session.prompt(probe.question, { expandPromptTemplates: false });
       const last = session.messages.at(-1);
       assert.ok(last?.role === 'assistant');
       assert.equal(last.stopReason, 'stop', last.errorMessage);
-      if (session.getLastAssistantText()?.trim() === references[i]) correct++;
-      if (i === probes[39]) report('first 40 turns including seed', readUsage(dir).entries);
+      if (session.getLastAssistantText()?.trim() === probe.answer) correct++;
+      else misses.push(i + 1);
+      if (i === 39 && mode === 'standard') report('first 40 turns including seed', readUsage(dir).entries);
     }
   } finally {
     await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
@@ -118,15 +124,29 @@ async function benchmark() {
   report('compactor', summaries);
   const hit = report('overall', entries);
   const reopened = await readMemory(dir);
-  const exact = records.filter((s,i) => reopened.zoom(i, 1).endsWith(s)).length;
-  const ranked = records.filter((_, i) =>
+  const exact = records.filter((row, i) => reopened.text(i) === row.text).length;
+  const ranked = replay ? undefined : records.filter((_, i) =>
     reopened.retrieval.search(`migration ${i} release reference`, { before: records.length })[0]?.entry.i === i).length;
-  console.log({ correct, retries, probes: probes.length, exact, ranked, originals: records.length, errors, warnings });
+  console.log({ correct, misses, retries, probes: probes.length, exact, ranked, originals: records.length, errors, warnings });
   assert.deepEqual([...errors, ...warnings], []);
-  assert.ok(entries.every(e => e.provider === provider && e.model === model));
+  assert.ok(entries.every(e => e.provider === provider && e.model === (e.role === 'compactor' ? config.compactor.model : model)));
   assert.ok(main.length >= probes.length && summaries.length > 0);
   assert.equal(exact, records.length);
-  assert.equal(ranked, records.length);
+  if (!replay) assert.equal(ranked, records.length);
   assert.equal(correct, probes.length);
   if (mode === 'standard') assert.ok(hit >= 0.95, 'Overall cached input below 95%');
+}
+
+function synthetic(mode: string) {
+  const references = Array.from({ length: mode === 'long' ? 384 : 320 }, (_, i) => createHash('sha256').update(`release-${i}`).digest('hex').slice(0, 12));
+  const lines = references.map((reference, i) =>
+    `Migration ${i} for shard ${i % 23}. Release reference ${reference}. ` +
+    Array.from({ length: mode === 'long' && i % 40 === 0 ? 300 : 5 }, (_, j) => `Batch ${j} processed ${(i+1)*(j+3)} rows in ${i+j+2} ms with ${i%7} skipped duplicates.`).join(' '));
+  const indices = mode === 'long' ? lines.flatMap((line, i) => Buffer.byteLength(line) > NODE ? [i] : [])
+    : Array.from({ length: mode === 'baseline' ? 40 : 96 }, (_, i) => (i * 137 + 3) % lines.length);
+  const records = lines.map(text => ({ kind: 'user' as const, text }));
+  const probes = indices.map(i => ({
+    question: `Give only the release reference for migration ${i}. Use zoom on message ${i} if needed.`, answer: references[i],
+  }));
+  return { records, probes };
 }

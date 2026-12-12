@@ -4,10 +4,11 @@ import { getAgentDir, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { record } from '../src/core/cache.ts';
 import { listProfiles } from '../src/profiles.ts';
 import { atomicWrite } from '../src/store.ts';
-import { createCodexProfile, provider, model } from './codex-profile.ts';
+import { compactor, createCodexProfile, provider, model } from './codex-profile.ts';
 
 const runtime = await ModelRuntime.create();
 if (!runtime.isUsingOAuth(provider)) throw new Error('Use /login in Pi and select OpenAI Codex.');
+if (!runtime.getModel(compactor.provider, compactor.model)) throw new Error('GPT-6 Luna is missing from the Pi catalog.');
 if (!runtime.getModel(provider, model)) {
   const path = join(getAgentDir(), 'models.json');
   const current: unknown = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
