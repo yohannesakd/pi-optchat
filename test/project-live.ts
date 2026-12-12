@@ -11,6 +11,7 @@ import { profilePath, loadConfig, saveConfig } from '../src/profiles.ts';
 import { record } from '../src/core/cache.ts';
 import { textContent } from '../src/transcript.ts';
 import optchat from '../src/index.ts';
+import { evidenceParts } from './project-evidence.ts';
 import { feature, grade, moduleFile, sprint, type Rule } from './project-work.ts';
 
 assert.ok(process.argv[2], 'Supply a new output directory');
@@ -29,7 +30,7 @@ saveConfig(dir, { ...loadConfig(dir), main, subagent: main, compactor: { ...comp
 const workload = Array.from({ length: 250 }, (_, n) => sprint(n)).flat();
 assert.equal(workload.length, 5000);
 const started = Date.now();
-writeFileSync(join(home, 'plan.json'), JSON.stringify({ started, config: loadConfig(dir), workload }));
+writeFileSync(join(home, 'plan.json'), JSON.stringify({ started, separateExcerpts: true, config: loadConfig(dir), workload }));
 let turn = 0, retries = 0, requests = 0, shared = 0, bytes = 0, cacheKey: string | undefined;
 let previous = Buffer.alloc(0);
 const modules = new Map<number, ReturnType<typeof moduleFile>>();
@@ -77,17 +78,8 @@ const loader = new DefaultResourceLoader({ cwd: home, agentDir: getAgentDir(), s
       if (!turn || requests) return;
       const body = messages.filter(m => m.role !== 'system' && 'content' in m)
         .map(m => 'content' in m ? textContent(m.content) : '').join('\n');
-      const end = body.indexOf('</chat>');
-      const tail = body.slice(end + 7);
-      const latest = messages.findLast(m => m.role === 'user');
-      const user = latest?.role === 'user' ? textContent(latest.content) : '';
-      const marker = '[Historical search excerpt,';
-      const last = user.includes(marker) ? tail.lastIndexOf(marker) : -1;
-      const evidence = last < 0 ? '' : tail.slice(last).split('\n\n')[0];
-      if (end < 0) return;
-      if (contains(body.slice(0, end))) channels.add('view');
-      if (contains(tail.slice(0, last < 0 ? undefined : last))) channels.add('conversation');
-      if (contains(evidence)) channels.add('excerpt');
+      if (!body.includes('</chat>')) return;
+      for (const [channel, text] of Object.entries(evidenceParts(body))) if (contains(text)) channels.add(channel);
     });
     pi.on('before_provider_request', ({ payload }) => {
       if (!record(payload) || !Array.isArray(payload.input)) return;

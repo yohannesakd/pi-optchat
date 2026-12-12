@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readMemory } from '../src/memory.ts';
 import { loadUsage, summarizeUsage, type UsageEntry } from '../src/usage-record.ts';
+import { sources } from './project-evidence.ts';
 import { feature, sprint, type Task } from './project-work.ts';
 
 const home = process.argv[2];
@@ -15,6 +16,7 @@ const lines = (name: string) => {
 };
 type Row = Task & { turn: number; reply: string; channels: string[]; calls: string[]; correct?: boolean;
   checks?: boolean[]; retries: number; requests: number; ms: number; actual?: Task['rule'] };
+const separateExcerpts = JSON.parse(readFileSync(join(home, 'plan.json'), 'utf8')).separateExcerpts === true;
 const rows: Row[] = lines('turns');
 const events = lines('events');
 const requests = lines('requests').filter(r => r.turn <= rows.length);
@@ -37,6 +39,7 @@ for (const [i, row] of rows.entries()) {
   assert.equal(row.turn, i + 1);
   assert.equal(row.prompt, task.prompt);
   assert.equal(row.kind, task.kind);
+  assert.equal(row.source, task.source);
   if (users[i] === undefined || memory.text(users[i]) !== row.prompt) missing.push(row.turn);
   if (task.rule) {
     const { project, site } = feature(Math.floor(i / 20));
@@ -76,8 +79,8 @@ const misses = scored.filter(r => !r.correct);
 const transfers = scored.filter(r => r.kind === 'cross-project edit');
 // Record numbers distinguish seeing the original decision from seeing the same value in a later reply.
 const lookups = scored.filter(r => r.calls.some(t => t === 'search' || t === 'zoom'));
-function directEvidence(row: Row) {
-  const start = users[row.source! - 1], end = users[row.source!];
+function directEvidence(row: Row, turn = row.source!) {
+  const start = users[turn - 1], end = users[turn];
   const source = row.kind === 'tool recall' ? memory.root.slice(start, end).find(e =>
     e.kind === 'echo' && memory.text(e.i).includes(row.answer!))?.i : start;
   if (source === undefined) return 'source absent';
@@ -88,7 +91,12 @@ function directEvidence(row: Row) {
 }
 const timestamp = events.find(e => e.start)?.start;
 const elapsed = rows.reduce((ms, r) => ms + r.ms, 0);
-const channel = (r: Row) => ['view', 'conversation', 'excerpt', 'search', 'zoom'].find(k => r.channels.includes(k)) ?? 'unseen';
+const channel = (r: Row) => r.channels.map(k =>
+  k === 'conversation' && !separateExcerpts ? 'conversation or excerpt' : k).join(' + ') || 'unseen';
+function age(row: Row) {
+  const distance = row.turn - (row.rule ? sources(row).cutoff! : row.source!);
+  return distance < 100 ? '<100' : distance < 500 ? '100-499' : distance < 1500 ? '500-1499' : distance < 3000 ? '1500-2999' : '3000+';
+}
 const attempts = rows.reduce((n, r) => n + r.requests, 0);
 // The previous serialization closes with two brackets. An appended request replaces both.
 const changed = (r: { priorBytes: number; shared: number }) => r.priorBytes > 0 && r.shared < r.priorBytes - 2;
@@ -113,17 +121,18 @@ console.log(JSON.stringify({
   finished, failed: !!events.at(-1)?.failure, turns: rows.length, started: timestamp && new Date(timestamp), seconds: Math.round(elapsed / 1000),
   fileDrift, ciReports: verifiedReports.size, records: memory.root.length, folded: memory.view.filter(p => p.l > 0).length, missing, mismatched, missingReports,
   score: score(scored), byTask: split(r => r.kind!), transferByTransform: split(r => ['copy', 'double', 'reverse'][r.transformation!], transfers),
-  transferByAge: split(r => {
-    const age = r.turn - r.source!;
-    return age < 100 ? '<100' : age < 500 ? '100-499' : age < 1500 ? '500-1499' : age < 3000 ? '1500-2999' : '3000+';
-  }, transfers),
+  transferByCutoffAge: split(age, transfers),
+  recallByAge: split(age, scored.filter(r => r.answer)),
   markerVisibility: split(channel, scored.filter(r => !!r.track || r.kind === 'tool recall')),
+  numericOccurrences: split(channel, scored.filter(r => r.kind === 'current' || r.kind === 'superseded')),
   transferFields: Object.fromEntries((['event', 'limit', 'inclusive', 'missing'] as const).map(k =>
     [k, transfers.filter(r => r.actual?.[k] === r.rule?.[k]).length])),
-  originalInToolOutput: split(directEvidence, lookups),
+  originalInToolOutput: split(r => directEvidence(r), lookups.filter(r => !r.rule)),
+  editSourcesInToolOutput: Object.fromEntries((['event', 'cutoff', 'equality'] as const).map(field =>
+    [field, split(r => directEvidence(r, sources(r)[field]), lookups.filter(r => !!r.rule))])),
   visibleMarker: split(r => r.channels.length ? 'present' : 'absent', transfers),
   explicitLookup: split(r => r.calls.some(t => t === 'search' || t === 'zoom') ? 'yes' : 'no'),
-  misses: misses.slice(-20).map(r => ({ turn: r.turn, kind: r.kind, source: r.source, channels: r.channels, calls: r.calls })),
+  misses: misses.slice(-20).map(r => ({ turn: r.turn, kind: r.kind, sources: sources(r), channels: channel(r), calls: r.calls })),
   calls: Object.fromEntries(tools.map(name => [name, reports.filter(t => t.name === name).length])),
   retries: rows.reduce((n, r) => n + r.retries, 0), toolErrors: reports.filter(t => t.error).length,
   exactRecall: score(scored.filter(r => r.answer)), edits: score(scored.filter(r => r.rule)),
@@ -134,7 +143,13 @@ console.log(JSON.stringify({
   main: usage(main), warm: usage(main.slice(1)), compactor: usage(entries.filter(e => e.role === 'compactor')),
   all: usage(entries), invalid, torn, blocks,
 }, null, 2));
+if (process.argv.includes('--require-complete')) assert.ok(finished, 'Incomplete project run');
 if (finished) {
+  const starts = events.filter(e => e.start).map(e => e.turn);
+  assert.deepEqual(starts, plan.map((_, i) => i + 1));
+  assert.equal(new Set(main.map(e => e.session)).size, 1);
+  assert.ok(main[0]?.session);
+  assert.equal(scored.length, plan.filter(t => t.kind).length);
   assert.equal(rows.length, plan.length);
   assert.equal(users.length, plan.length);
   assert.deepEqual([...missing, ...mismatched], []);
