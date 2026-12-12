@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAssistantMessageEventStream, type AssistantMessage, type Context } from '@earendil-works/pi-ai';
 import { ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
+import { createHandoffSummarizer } from '../src/handoff.ts';
 import { createCompressor } from '../src/compactor.ts';
 import { createCompressor as coreCompressor } from '../src/core/compactor.ts';
 import { COMPACT } from '../src/core/prompts.ts';
@@ -260,6 +261,12 @@ test('Codex compaction keeps low effort and requests Fast only when enabled', as
       new AbortController().signal), /stop before transport/);
     fast = false;
   }
+  fast = true;
+  const handoff = createHandoffSummarizer(registry, () => ({ provider: 'openai-codex', model: 'gpt-6.3-astra', thinking: 'low' }),
+    () => {}, [], undefined, () => fast);
+  await assert.rejects(handoff({ id: 'a1', task: 'Task', cwd: dir, model: 'openai-codex/gpt-6.3-astra', thinking: 'medium',
+    parentSession: 'main', started: 0, depth: 1, state: 'completed', guidance: [] }, []), /stop before transport/);
   const base = { model: 'gpt-6.3-astra', input: ['summary'] };
-  assert.deepEqual(await Promise.all(bodies), [{ ...base, service_tier: 'priority' }, base]);
+  const priority = { ...base, service_tier: 'priority' };
+  assert.deepEqual(await Promise.all(bodies), [priority, base, priority]);
 });

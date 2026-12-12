@@ -40,16 +40,19 @@ Setup adds GPT-6.3 Astra to Pi’s model catalog if missing. It preserves existi
 If you already configured the Codex provider, merge the missing model from [codex.json](examples/codex.json) into its model list.
 The launcher loads this checkout with extension discovery disabled.
 
-The new profile uses Astra medium for chat and subagents. It requests low effort and Fast mode for summaries and imports.
+The new profile uses Astra medium for chat and subagents. It requests low effort and Fast mode for memory summaries, handoffs and imports.
 Fast mode increases usage. Turn off **Codex Fast compaction** in `/optchat settings` to use standard speed.
 Each parent summarizes eight children without resending the chat. Originals remain available through `zoom`.
 Enable **Memory search** for local ranked retrieval.
 
 `npm run bench:codex` uses real subscription capacity in a temporary profile.
 It builds a tree over 320 synthetic records and asks 96 questions with message IDs.
-It checks exact answers, reopens the log, and tests ranked retrieval without message IDs.
+It checks exact answers and reopens the log. A separate local index replay ranks records by migration number.
 The cache check requires at least 95% of all input tokens to come from cache, including setup summaries and cold requests.
-See the [benchmark results](docs/codex-benchmark.md). The estimate uses [OpenAI API rates](https://developers.openai.com/api/docs/pricing) at the requested tiers. Subscription charges can differ.
+Use `npm run bench:codex -- baseline` for 40 turns with full-context merges.
+Use `npm run bench:codex -- long` to test long messages and view folding.
+The benchmark prints Pi’s cost estimate and the [API equivalent](https://developers.openai.com/api/docs/pricing) at the requested tiers.
+Failed runs retain the temporary profile. See the [benchmark results](docs/codex-benchmark.md).
 
 ## Quick start
 

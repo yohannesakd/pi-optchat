@@ -54,9 +54,14 @@ test('ranked search distinguishes numbered items from the same numbers in other 
   const memory = new Memory(dir, async () => 'summary');
   try {
     for (let i = 0; i < 32; i++) memory.append('user', `Ticket ${i} in queue ${31-i}. Release label red. Batch ${31-i}.`);
-    for (const id of [3, 17]) {
+    for (let id = 0; id < 32; id++) {
       const first = memory.retrieval.search(`ticket ${id} release label`)[0];
       assert.equal(first.entry.i, id);
+    }
+    for (let i = 0; i < 32; i++) memory.append('user', `Migration ${i} for shard ${31-i}. Release reference abc. Processed ${31-i} rows.`);
+    for (let id = 0; id < 32; id++) {
+      const first = memory.retrieval.search(`migration ${id} release reference`)[0];
+      assert.equal(first.entry.i, 32 + id);
     }
   } finally { await memory.close(); removeDir(dir); }
 });

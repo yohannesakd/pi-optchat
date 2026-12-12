@@ -1,7 +1,7 @@
 import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { isRetryableAssistantError, type AssistantMessage } from '@earendil-works/pi-ai';
-import { reasoningFor } from './compactor.ts';
+import { reasoningFor, summaryStream } from './compactor.ts';
 import { noteLimits, noteRefusal } from './limits.ts';
 import type { ModelChoice } from './profiles.ts';
 import { retryTransient } from './core/compactor.ts';
@@ -38,7 +38,8 @@ function formatEvidence({ run, messages, transcriptError }: HandoffEvidence) {
 /** Summarize in one call when possible; otherwise fold chunks with the prior handoff included in the budget. `limits` is the
  * profile's folder where its answers keep the subscription's limits, as the compactor's do. */
 export function createHandoffSummarizer(registry: ModelRegistry, choice: () => ModelChoice,
-  usage: (message: AssistantMessage) => void, retryDelays?: readonly number[], limits?: string) {
+  usage: (message: AssistantMessage) => void, retryDelays?: readonly number[], limits?: string, fast?: () => boolean) {
+  const stream = summaryStream(registry, fast);
   return async (run: RunInfo, messages: AgentMessage[], descendants: HandoffEvidence[] = [], signal?: AbortSignal) => {
     const selected = choice(), model = registry.find(selected.provider, selected.model);
     if (!model) throw new Error('Profile compactor model unavailable');
@@ -58,7 +59,7 @@ export function createHandoffSummarizer(registry: ModelRegistry, choice: () => M
       let end = Math.min(transcript.length, offset + available);
       // Keep multibyte characters intact at chunk boundaries.
       while (end < transcript.length && (transcript[end] & 0xc0) === 0x80) end--;
-      const reply = await retryTransient(() => registry.streamSimple(model, {
+      const reply = await retryTransient(() => stream(model, {
         systemPrompt: HANDOFF,
         messages: [{ role: 'user', timestamp: Date.now(), content: prefix + transcript.subarray(offset, end).toString('utf8') }],
       }, { reasoning: reasoningFor(model, selected.thinking), maxTokens, signal: AbortSignal.any([AbortSignal.timeout(HANDOFF_TIMEOUT), ...signal ? [signal] : []]),
