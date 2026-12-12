@@ -46,6 +46,15 @@ Turn off **Codex Fast compaction** in `/optchat settings` to avoid the Fast prem
 Each parent summarizes eight children without resending the chat. Originals remain available through `zoom`.
 The Codex profile enables local **Memory search**. Remote semantic search stays off.
 
+In the main Codex chat, `id+1=` marks a line that matches the original message exactly.
+A line with `|` can be a summary. For missing details, `search` in `excerpt` mode returns up to four focused passages by default.
+Use `zoom` to check the full source. Ranked search still includes neighboring messages.
+With search enabled and older messages folded, a short user question can also bring up to two local search excerpts into the prompt.
+This step ranks the question up to the first question mark against the local message index. The chat model receives the passages as historical data.
+When the exact previous question and answer already end the view, Codex omits the duplicate exchange.
+Codex can use up to 16 KB of unused previous-exchange space to keep appending to the same prefix across a tree fold.
+This affects the live prompt only. The saved tree and its 128 KB view budget stay unchanged.
+
 `npm run bench:codex` uses real subscription capacity in a temporary profile.
 It builds a tree over 320 synthetic records and asks 96 questions with message IDs.
 It checks exact answers and reopens the log. A separate local index replay ranks records by migration number.
@@ -54,7 +63,7 @@ Use `npm run bench:codex -- baseline` for 40 turns with full-context merges.
 Use `npm run bench:codex -- long` to test long messages and view folding.
 The guided runs use only zoom to match the original control.
 Use `npm run bench:codex -- replay /path/to/replay.json` for [unguided coding recall](docs/codex-benchmark.md#coding-replay).
-The benchmark reports Pi’s API cost estimate per model. The subscription bill can differ.
+Set `BENCH_TRACE=1` to print per-request prefix lengths in bytes. The benchmark reports Pi’s API cost estimate per model. The subscription bill can differ.
 Failed runs retain the temporary profile. See the [benchmark results](docs/codex-benchmark.md).
 
 ## Quick start

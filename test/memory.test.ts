@@ -12,7 +12,7 @@ import { Refused, cap, CAP, SOURCE, NODE, start, end, bytes, mostDue, type Compr
 import { appendJson, localDay } from '../src/store.ts';
 import { lockProfile } from '../src/profiles.ts';
 import { splitView, cachePayload } from '../src/core/cache.ts';
-import { logMessage, buildContext } from '../src/transcript.ts';
+import { logMessage, buildContext, exchangeInView } from '../src/transcript.ts';
 import { boundedMessage, placeView } from '../src/core/messages.ts';
 import { Inbox } from '../src/inbox.ts';
 import { compaction } from '../src/core/prompts.ts';
@@ -599,6 +599,12 @@ test('next turn excludes old conversation; current tool loop and reasoning remai
   const assistant: AssistantMessage = { role: 'assistant', content: [{ type: 'thinking', thinking: 'private thoughts', thinkingSignature: 'signed' }, { type: 'text', text: 'visible reply' }],
     api: 'anthropic-messages', provider: 'anthropic', model: 'fixture', stopReason: 'stop', timestamp: 3,
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+  const visible = '<chat>\n8+1=user: OLD FULL CONVERSATION\n9+1=talk: visible reply\n</chat>';
+  const last = { ...assistant, content: assistant.content.slice(1) };
+  assert.ok(exchangeInView(visible, [old, last], 10));
+  assert.ok(!exchangeInView(visible.replace('9+1=', '9+1|'), [old, last], 10));
+  assert.ok(!exchangeInView(visible, [current, last], 10));
+  assert.ok(!exchangeInView(visible, [old, assistant], 10));
   const projected = buildContext([system, old, current, assistant], [current, assistant], '<chat>\n0+1|old summary\n</chat>', 'new system');
   assert.ok(!JSON.stringify(projected).includes('OLD FULL CONVERSATION'));
   assert.equal(projected[2], assistant);

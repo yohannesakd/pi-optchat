@@ -71,15 +71,15 @@ const searchParameters = Type.Object({
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: RANKED_SEARCH_MAX_LIMIT })),
   offset: Type.Optional(Type.Integer({ minimum: 0 })),
   before: Type.Optional(Type.Integer({ minimum: 0 })),
-  mode: Type.Optional(Type.Union([Type.Literal('ranked'), Type.Literal('exact')])),
+  mode: Type.Optional(Type.Union([Type.Literal('ranked'), Type.Literal('excerpt'), Type.Literal('exact')])),
 });
 
 export const searchTool = (memory: () => Memory, defaultBefore?: () => number | undefined) => ({ name: 'search', label: 'Search memory',
-  description: `Ranked hybrid search over original messages (default ${RANKED_SEARCH_DEFAULT_LIMIT} diversified hits with dates and neighbor context; paginate with offset, filter to user statements with role: "user", or restrict older hits with before: id; mode: "exact" does newest-first exact substring match). Use zoom(id, 1) to read a hit whole.`,
+  description: `Ranked hybrid search over original messages (default ${RANKED_SEARCH_DEFAULT_LIMIT} diversified hits with dates and neighbor context; paginate with offset, filter to user statements with role: "user", or restrict older hits with before: id; mode: "excerpt" returns focused original passages without neighbors; mode: "exact" does newest-first exact substring match). Use zoom(id, 1) to read a hit whole.`,
   parameters: searchParameters,
   async execute(_id: string, args: Static<typeof searchParameters>, signal?: AbortSignal) {
     const cutoff = defaultBefore?.();
     const before = args.before === undefined ? cutoff : cutoff === undefined ? args.before : Math.min(args.before, cutoff);
     if (args.mode === 'exact') return result(searchPage(memory(), args.text, before, { role: args.role, limit: args.limit, offset: args.offset }));
-    return result(await rankedSearchPageAsync(memory(), args.text, { role: args.role, limit: args.limit, offset: args.offset, before }, signal));
+    return result(await rankedSearchPageAsync(memory(), args.text, { role: args.role, limit: args.limit, offset: args.offset, before, excerpts: args.mode === 'excerpt' }, signal));
   } });

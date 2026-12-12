@@ -1,6 +1,61 @@
 # Codex memory benchmark
 
-## Luna compactor results
+## Codex prefix and retrieval changes
+
+Tests on 12 December 2026 used GPT-6.3 Astra medium and GPT-6 Luna low through Pi. The baseline was `4f24dec`.
+The guided run reused **99.38% of Astra input after the first request**. Including that request, Astra reused 98.40%.
+Including Luna and all cold input, the run reused 96.73%. The coding replays fell short of the 95% cache goal.
+
+| Workload | Correct | Astra calls | Astra uncached | Astra cache | All input | Cached input | Output | Overall cache | API estimate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Guided before | 96/96 | 192 | 129,396 | 97.69% | 5,702,146 | 5,476,608 | 17,349 | 96.04% | $3.3503 |
+| Guided after | 96/96 | 96 | 59,012 | 98.40% | 3,746,699 | 3,624,320 | 12,066 | 96.73% | $1.9759 |
+| Coding before | 24/24 | 81 | 67,051 | 91.68% | 1,023,253 | 752,256 | 11,993 | 73.52% | $0.9142 |
+| Coding after | 24/24 | 48 | 35,122 | 91.44% | 643,201 | 385,152 | 12,265 | 59.88% | $0.4920 |
+| Folded before | 24/24 | 84 | 57,752 | 90.20% | 805,619 | 559,872 | 13,921 | 69.50% | $0.7616 |
+| Folded after, trial 1 | 24/24 | 41 | 34,909 | 79.81% | 369,716 | 162,304 | 9,901 | 43.90% | $0.3790 |
+| Folded after, trial 2 | 24/24 | 41 | 117,937 | 38.05% | 393,437 | 87,936 | 11,763 | 22.35% | $1.0210 |
+| Folded after, trial 3 | 24/24 | 39 | 165,554 | 35.95% | 448,945 | 112,256 | 10,607 | 25.00% | $1.4073 |
+
+Each run had a fresh profile. Tests used the same deterministic migration references and the same 24 coding questions.
+The private coding fixture was rebuilt from the earlier project history and matched the original record count and byte count.
+The folded and default tests share those 24 questions. Repeated trials measure variation on this fixture, not independent recall across projects.
+The 24th question asks about the full suite after a fix. The fixture states 512 passes for a full run and confirms the later full run passed, but gives no separate pass count for that run. We kept the original answer key.
+
+### What changed
+
+The guided test still supplies IDs and allows zoom. The model read the marked original messages directly on all 96 turns.
+This removed 96 main requests. During a fold the live prompt can retain the old prefix within the unused previous-exchange allowance.
+The saved tree still folds at the original threshold. The first request had 36,538 uncached input tokens and the other 95 had 22,474 combined.
+The guided cost fell 41%. On the default coding replay, Astra had 23 searches, nine in excerpt mode, and one zoom. Cost fell 46%.
+
+Use `BENCH_TRACE=1 npm run bench:codex` to print the length of the common prefix between consecutive logical requests.
+The trace compares UTF-8 bytes of the serialized tools, instructions and input before transport. It includes retries and excludes the first request from prefix percentages.
+The guided run shared 99.76% of these bytes across turns. The default coding run shared 97.74%.
+The table uses cached input tokens reported by the provider. The byte comparison cannot establish why the provider missed a cache entry.
+
+### Development runs
+
+Before retaining the prefix, the guided run answered all 96 questions but missed the 95% gate at 94.72% ($2.32).
+At turn 26 the shared prefix fell to 7.5% of the next request. The initial coding replay answered 24/24 ($0.42).
+Two folded trials without automatic local lookup scored 23/24 ($0.47 and $0.51). Both confused original input size with view size.
+An initial single-hit lookup scored 24/24 ($0.59) and then 23/24 ($0.50). The latter confused a targeted test run with the full suite.
+A further single-hit run scored 24/24 ($0.67). With the user-role boost, earlier questions with similar phrasing could outrank their answers.
+The final local lookup uses BM25 over original messages, omits trailing formatting directions after the question mark and considers two matches.
+It skips originals already marked verbatim. This lookup runs only in the main Codex chat with memory search enabled, a folded view and a short user question.
+
+The first two folded runs with this change overlapped. Both used 15 searches and two zooms.
+Between turns, their request prefixes shared 93.17% and 93.58% of logical bytes. Astra reported 79.81% and 38.05% cached input.
+The second run cost more than the baseline despite using less than half the total input.
+A standalone third run shared 96.11% of request bytes between turns and had 35.95% Astra cache reuse.
+Eight of its first nine main requests had zero cached tokens. The cause of the variation is unknown.
+The three folded runs averaged $0.94, above the single $0.76 baseline. All three restored 82/82 originals and had zero automatic retries.
+The guided and default runs exercised the paths without automatic lookup, which requires both search and a folded view.
+
+All 12 live runs in this optimization pass, including the failed gates, used 12,709,639 input tokens (9,871,104 cached) and 151,386 output tokens.
+Pi estimated $10.77 in API costs. This excludes development and review conversations. Subscription usage can differ.
+
+## Luna compactor baseline
 
 The Codex profile uses GPT-6.3 Astra medium for chat and GPT-6 Luna low at standard speed for compaction.
 On 12 December 2026 the 96-turn guided test answered 96/96 correctly and restored 320/320 originals.

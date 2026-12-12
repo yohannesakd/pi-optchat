@@ -334,7 +334,35 @@ export class Memory {
     if (!this.node(part)) this.unbuilt.add(i);
   }
   get view(): readonly Part[] { return this.chat.parts; }
-  render() { return `${VIEW_OPEN}${this.view.map(p => `${partStart(p, this.arity)}+${this.arity ** p.l}|${flat(this.line(p))}`).join('\n')}\n</chat>`; }
+  private viewLine(p: Part, markOriginals: boolean) {
+    const line = flat(this.line(p));
+    const exact = markOriginals && !p.l && line === `${head(this.root[p.i])}: ${this.text(p.i)}`;
+    return `${partStart(p, this.arity)}+${this.arity ** p.l}${exact ? '=' : '|'}${line}`;
+  }
+  render() { return `${VIEW_OPEN}${this.view.map(p => this.viewLine(p, false)).join('\n')}\n</chat>`; }
+
+  // Keep the last complete prefix for this memory only. The persisted tree folds on its normal
+  // schedule. Use spare request space for newer leaves until the next complete view is needed.
+  private prefix?: { text: string; count: number };
+  renderCodex(spareBytes = 0) {
+    const count = this.root.length;
+    const limit = this.budget + spareBytes;
+    let text = this.prefix?.text ?? '';
+    if (this.prefix) {
+      let size = bytes(text + '</chat>');
+      for (let i = this.prefix.count; i < count && size <= limit; i++) {
+        const part = { l: 0, i };
+        if (!this.node(part)) { text = ''; break; }
+        const line = this.viewLine(part, true) + '\n';
+        size += bytes(line);
+        text += line;
+      }
+      if (size > limit) text = '';
+    }
+    if (!text) text = VIEW_OPEN + this.view.map(p => this.viewLine(p, true)).join('\n') + '\n';
+    this.prefix = count && this.ready ? { text, count } : undefined;
+    return text + '</chat>';
+  }
   get ready() { return this.view.every(p => this.node(p)); }
   get pending() { return this.unbuilt.size; }
   get active() { return this.busy.size; }

@@ -11,11 +11,11 @@ import { atomicWrite, storeFor } from './store.ts';
 import { createCompressor } from './compactor.ts';
 import { createGeminiEmbedder, fileVectorCache } from './embeddings.ts';
 import { applyConfig, createProfile, describeOwner, holdProfile, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profilePath, readInstructions, type ModelChoice, rememberProfile, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
-import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './core/prompts.ts';
+import { allowSearch, CODEX_SEARCH_DOC, CODEX_VIEW_DOC, CONTINUITY, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './core/prompts.ts';
 import { MASTER, modelsHint } from './prompts.ts';
 import { cachePayloadFor, record } from './core/cache.ts';
 import { saveImages } from './images.ts';
-import { asUser, atWork, buildContext, logMessage, previousExchange, refreshFraction, reportReceipt, REPORT_RECEIPT, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
+import { asUser, atWork, buildContext, exchangeInView, logMessage, PREVIOUS_EXCHANGE, previousExchange, refreshFraction, reportReceipt, REPORT_RECEIPT, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
 import { boundedMessage, refreshedRun, refreshBudget, refreshPoint } from './core/messages.ts';
 import { registerReportRenderer, type ReportDetails } from './report-message.ts';
 import { memoryTools } from './tools.ts';
@@ -79,11 +79,13 @@ export default function optchat(pi: ExtensionAPI) {
   let closeWindows: (() => Promise<void>) | undefined;
   let recovery: Promise<void> | undefined;
   let run: AgentMessage[] = [];
-  let previous: AgentMessage[] = [];
+  let previous: ReturnType<typeof previousExchange> = [];
   let logged = 0;
   /** After a mid-turn refresh (#146), the run is sent from here on, after its task; 0 sends it whole. */
   let keep = 0;
   let view: string | undefined;
+  let viewCount = 0;
+  let userPrompt = '', passage = '';
   let searchCutoff: number | undefined;
   let runStarted = false;
   /** The run was started by a custom message (`sendMessage` with `triggerTurn` while idle): its first message is that input, shown or hidden. */
@@ -518,7 +520,11 @@ export default function optchat(pi: ExtensionAPI) {
     pi.appendEntry(RUN_BOUNDARY, { state: 'start' });
     // Pi's own prompt sections (AGENTS.md files, skills, cwd) stay; the profile's instructions go last.
     syncSearch(a.config);
-    event.systemPromptOptions.customPrompt = allowSearch(`${MASTER}\n\n${modelsHint(a.config.subagent)}\n\n${VIEW_DOC}${a.config.previousExchange ? CONTINUITY : ''}${a.config.memorySearch ? SEARCH_DOC : ''}`, a.config.memorySearch);
+    const codex = ctx.model?.api === 'openai-codex-responses';
+    userPrompt = codex && a.config.memorySearch && event.messageType === 'user' ? event.prompt : '';
+    const layout = codex ? CODEX_VIEW_DOC : VIEW_DOC;
+    const search = codex ? CODEX_SEARCH_DOC : SEARCH_DOC;
+    event.systemPromptOptions.customPrompt = allowSearch(`${MASTER}\n\n${modelsHint(a.config.subagent)}\n\n${layout}${a.config.previousExchange ? CONTINUITY : ''}${a.config.memorySearch ? search : ''}`, a.config.memorySearch);
     event.systemPromptOptions.sections.instructions = `${readInstructions(a.dir)}\n\n${IMPORT_GUIDANCE}`;
     refreshContextFiles(event.systemPromptOptions);
   });
@@ -572,6 +578,13 @@ export default function optchat(pi: ExtensionAPI) {
       const a = required();
       if (importing || pendingImport(a.dir)) throw new Error('Profile is unavailable while importing.');
       if (fault) throw new Error(fault);
+      const captureView = () => {
+        viewCount = a.memory.root.length;
+        if (ctx.model?.api !== 'openai-codex-responses') return a.memory.render();
+        const allowance = a.config.previousExchange ? Math.min(PREVIOUS_EXCHANGE, a.config.previousExchangeKB * 1000) : 0;
+        const used = previous.reduce((n, m) => n + Buffer.byteLength(textContent(m.content)), 0);
+        return a.memory.renderCodex(Math.max(0, allowance - used));
+      };
       if (view === undefined) {
         // A misconfigured summarizer retries forever, so say why instead of spinning silently.
         let shown: string | undefined;
@@ -584,7 +597,9 @@ export default function optchat(pi: ExtensionAPI) {
         const unsubscribe = a.memory.onChange(show);
         try { await a.memory.settle(ctx.signal); } finally { unsubscribe(); ctx.ui.setWorkingMessage(); }
         searchCutoff = a.memory.root.length; // Exclude this turn's question and tool messages from historical search.
-        view = a.memory.render(); // Capture old history before logging the new input.
+        view = captureView(); // Capture old history before logging the new input.
+        passage = userPrompt && a.config.memorySearch && ctx.model?.api === 'openai-codex-responses'
+          ? a.memory.retrieval.questionPassage(view, userPrompt) : '';
         flush();
       }
       // A turn past its budget moves its steps into the view, keeping the task and the last tool call whole (#146).
@@ -593,11 +608,12 @@ export default function optchat(pi: ExtensionAPI) {
         const { cut, size } = refresh, began = Date.now();
         ctx.ui.setWorkingMessage(`OptChat: moving this turn's ${Math.round(size / 4000)}k tokens into memory…`);
         try { flush(); await a.memory.settle(ctx.signal); } finally { ctx.ui.setWorkingMessage(); }
-        view = a.memory.render(); keep = cut;
+        view = captureView(); keep = cut;
         ctx.ui.notify(`OptChat moved ${Math.round(size / 4000)}k tokens of this turn into memory (${((Date.now() - began) / 1000).toFixed(1)}s).`, 'info');
       }
       // Built on every call, unlike the view, so it is never out of date; it goes last, after everything cached.
-      return { messages: buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view, ctx.getSystemPrompt(), previous, atWork(a.children.working)) };
+      const continuity = exchangeInView(view, previous, viewCount) ? [] : previous;
+      return { messages: buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view + passage, ctx.getSystemPrompt(), continuity, atWork(a.children.working)) };
     } catch (error) {
       // Pi catches extension errors. Explicitly abort so it cannot fall back to old context.
       ctx.abort();

@@ -4,7 +4,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Memory } from '../src/memory.ts';
-import { SEARCH_PAGE, searchPage } from '../src/core/tools.ts';
+import { SEARCH_PAGE, searchPage, searchTool } from '../src/core/tools.ts';
 import { removeDir } from './support.ts';
 
 test('search finds original messages newest first, pages backwards, and never returns summaries or copies of memory', async () => {
@@ -63,5 +63,100 @@ test('ranked search distinguishes numbered items from the same numbers in other 
       const first = memory.retrieval.search(`migration ${id} release reference`)[0];
       assert.equal(first.entry.i, 32 + id);
     }
+  } finally { await memory.close(); removeDir(dir); }
+});
+
+test('verified originals stay stable across appends and never mark summaries or flattened lines as verbatim', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oc-original-'));
+  const memory = new Memory(dir, async () => 'user: short guess');
+  try {
+    memory.append('user', 'actual answer');
+    memory.append('user', 'a\nb');
+    memory.append('user', 'long '.repeat(200));
+    await memory.settle(undefined, 'tree');
+    const before = memory.renderCodex();
+    assert.match(before, /0\+1=user: actual answer\n1\+1\|user: a b\n2\+1\|user: short guess/);
+    memory.append('talk', 'later');
+    await memory.settle(undefined, 'tree');
+    assert.ok(memory.renderCodex().startsWith(before.split('</chat>')[0]));
+    assert.match(memory.render(), /0\+1\|user: actual answer/);
+  } finally { await memory.close(); removeDir(dir); }
+});
+
+test('excerpt mode returns focused original evidence without neighbors and respects the turn cutoff', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oc-excerpts-'));
+  const memory = new Memory(dir, async () => 'echo: inaccurate');
+  try {
+    memory.append('talk', 'unrelated previous');
+    memory.append('echo', 'x'.repeat(800) + ' deploy_marker = 731 ' + 'y'.repeat(800));
+    memory.append('user', 'deploy_marker = 999');
+    await memory.settle(undefined, 'tree');
+    const tool = searchTool(() => memory, () => 2);
+    const page = await tool.execute('id', { text: 'deploy_marker', mode: 'excerpt', before: 3 });
+    assert.match(page.content[0].text, /…x+ deploy_marker = 731 y+…/);
+    assert.doesNotMatch(page.content[0].text, /999|unrelated|inaccurate/);
+  } finally { await memory.close(); removeDir(dir); }
+});
+
+test('Codex holds an append-only prefix over a fold only while spare space remains', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oc-prefix-'));
+  const memory = new Memory(dir, async () => 'user: merged', () => {}, 800);
+  try {
+    const append = async (label: string) => {
+      memory.append('user', label + 'x'.repeat(300));
+      await memory.settle(undefined, 'tree');
+    };
+    await append('one');
+    await append('two');
+    const before = memory.renderCodex();
+    await append('three');
+    assert.match(memory.render(), /0\+2\|user: merged/);
+    const held = memory.renderCodex(400);
+    assert.ok(held.startsWith(before.slice(0, -'</chat>'.length)));
+    assert.match(held, /2\+1=user: three/);
+    const released = memory.renderCodex();
+    assert.match(released, /0\+2\|user: merged/);
+    assert.ok(Buffer.byteLength(released) <= memory.budget);
+    assert.match(memory.zoom(0, 1), /one/);
+    assert.match(memory.zoom(2, 1), /three/);
+  } finally { await memory.close(); removeDir(dir); }
+});
+
+test('a folded view can surface a different measurement from the one in its summary', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oc-passage-'));
+  const memory = new Memory(dir, async () => 'echo: initial sample 940 bytes', () => {}, 800);
+  try {
+    memory.append('echo', 'Initial sample 940 bytes. ' + 'x'.repeat(375));
+    memory.append('talk', 'After processing, the final sample measured 357 bytes. ' + 'y'.repeat(350));
+    await memory.settle(undefined, 'tree');
+    const view = memory.renderCodex();
+    assert.match(view, /0\+2\|echo: initial sample 940 bytes/);
+    const question = 'How many bytes did the final sample measure after processing?';
+    assert.match(memory.retrieval.questionPassage(view, question), /357 bytes/);
+    for (const prompt of ['Run the tests', 'What is it?', 'Inspect /search?sample=940', 'sample ? a : b'])
+      assert.equal(memory.retrieval.questionPassage(view, prompt), '');
+    assert.equal(memory.retrieval.questionPassage('<chat>\n0+1=user: sample\n</chat>', question), '');
+    memory.append('user', 'My final sample measurement was corrected to 18 bytes.');
+    await memory.settle(undefined, 'tree');
+    assert.doesNotMatch(memory.retrieval.questionPassage(memory.renderCodex(), 'What was my corrected measurement?'), /18 bytes/);
+    assert.equal(memory.root.length, 3);
+  } finally { await memory.close(); removeDir(dir); }
+});
+
+test('question lookup keeps supporting evidence when past questions share the requested answer format', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oc-evidence-'));
+  const memory = new Memory(dir, async () => 'talk: release', () => {}, 800);
+  try {
+    memory.append('talk', 'The complete offline suite passed 742 checks.');
+    memory.append('talk', 'The release fix passed the complete offline suite after the regression.');
+    memory.append('user', 'How many minutes did the release take? Give digits only.');
+    for (let i = 0; i < 6; i++) memory.append('echo', 'x'.repeat(250));
+    await memory.settle(undefined, 'tree');
+    const view = memory.renderCodex();
+    const question = 'How many offline checks passed after the release fix?';
+    const result = memory.retrieval.questionPassage(view, question);
+    assert.match(result, /release fix/);
+    assert.match(result, /742 checks/);
+    assert.equal(memory.retrieval.questionPassage(view, question + ' Give digits only.'), result);
   } finally { await memory.close(); removeDir(dir); }
 });

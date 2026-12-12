@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager, getAgentDir } from '@earendil-works/pi-coding-agent';
+import { record } from '../src/core/cache.ts';
 import { readCodingReplay } from './coding-replay.ts';
 import { createCodexProfile, provider, model } from '../examples/codex-profile.ts';
 import { createCompressor } from '../src/compactor.ts';
@@ -78,8 +79,23 @@ async function benchmark() {
     }
   } finally { await memory.close(); }
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: 'off' });
+  // Compare consecutive logical requests before transport. Never log the prompt or the cache key.
+  let previous = Buffer.alloc(0), lastTurn = -1, turn = 0;
+  const prefetchTurns = new Set<number>();
+  const prefixes: { turn: number; step: boolean; bytes: number; shared: number }[] = [];
   const loader = new DefaultResourceLoader({ cwd: home, agentDir: getAgentDir(), settingsManager,
-    noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [optchat] });
+    noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [optchat, pi => {
+      pi.on('before_provider_request', ({ payload }) => {
+        if (!record(payload) || !Array.isArray(payload.input)) return;
+        const current = Buffer.from(JSON.stringify([payload.tools, payload.instructions, payload.input]));
+        if (current.includes('[Historical search excerpt,')) prefetchTurns.add(turn);
+        let shared = 0;
+        while (shared < previous.length && shared < current.length && previous[shared] === current[shared]) shared++;
+        prefixes.push({ turn, step: lastTurn === turn, bytes: current.length, shared });
+        previous = current;
+        lastTurn = turn;
+      });
+    }] });
   await loader.reload();
   const manager = SessionManager.inMemory();
   manager.appendCustomEntry('optchat.profile', { name: 'bench' });
@@ -87,7 +103,16 @@ async function benchmark() {
     resourceLoader: loader, settingsManager, sessionManager: manager, tools: replay ? ['zoom', 'search'] : ['zoom'] });
   let correct = 0, retries = 0;
   const misses: number[] = [];
-  session.subscribe(event => { if (event.type === 'auto_retry_start') retries++; });
+  const calls = { search: 0, excerpts: 0, zoom: 0 };
+  session.subscribe(event => {
+    if (event.type === 'auto_retry_start') retries++;
+    if (event.type !== 'tool_execution_start') return;
+    if (event.toolName === 'zoom') calls.zoom++;
+    if (event.toolName === 'search') {
+      calls.search++;
+      if (record(event.args) && event.args.mode === 'excerpt') calls.excerpts++;
+    }
+  });
 
   function report(label: string, rows: UsageEntry[]) {
     let input = 0, cached = 0, output = 0, ledgerUsd = 0;
@@ -105,6 +130,7 @@ async function benchmark() {
     await session.bindExtensions({ onError: e => errors.push(e.error) });
     assert.equal(session.thinkingLevel, 'medium');
     for (const [i, probe] of probes.entries()) {
+      turn = i + 1;
       await session.prompt(probe.question, { expandPromptTemplates: false });
       const last = session.messages.at(-1);
       assert.ok(last?.role === 'assistant');
@@ -119,6 +145,14 @@ async function benchmark() {
   }
   const { entries, warnings } = readUsage(dir);
   const main = entries.filter(e => e.role === 'main'), summaries = entries.filter(e => e.role === 'compactor');
+  assert.ok(prefixes.length, 'Missing Codex request telemetry');
+  if (process.env.BENCH_TRACE === '1') for (const row of prefixes) console.log({ prefix: row });
+  for (const step of [false, true]) {
+    const rows = prefixes.slice(1).filter(row => row.step === step);
+    const bytes = rows.reduce((sum, row) => sum + row.bytes, 0);
+    const shared = rows.reduce((sum, row) => sum + row.shared, 0);
+    if (bytes) console.log({ boundary: step ? 'within turn' : 'between turns', requests: rows.length, bytes, shared, percent: 100 * shared / bytes });
+  }
   report('main', main);
   report('main after first request', main.slice(1));
   report('compactor', summaries);
@@ -127,7 +161,7 @@ async function benchmark() {
   const exact = records.filter((row, i) => reopened.text(i) === row.text).length;
   const ranked = replay ? undefined : records.filter((_, i) =>
     reopened.retrieval.search(`migration ${i} release reference`, { before: records.length })[0]?.entry.i === i).length;
-  console.log({ correct, misses, retries, probes: probes.length, exact, ranked, originals: records.length, errors, warnings });
+  console.log({ correct, misses, retries, calls, prefetched: prefetchTurns.size, probes: probes.length, exact, ranked, originals: records.length, errors, warnings });
   assert.deepEqual([...errors, ...warnings], []);
   assert.ok(entries.every(e => e.provider === provider && e.model === (e.role === 'compactor' ? config.compactor.model : model)));
   assert.ok(main.length >= probes.length && summaries.length > 0);

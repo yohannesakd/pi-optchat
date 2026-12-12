@@ -133,6 +133,15 @@ export function atWork(runs: readonly { id: string; task: string; title?: string
   }).join(', ') + '.';
 }
 
+/** A Codex view may already end with the complete preceding exchange. Keep the explicit
+ * messages for a fold, a different branch, multiline content, or any intervening tool activity. */
+export function exchangeInView(view: string, previous: readonly AgentMessage[], count: number) {
+  const [question, answer] = previous;
+  if (previous.length !== 2 || question.role !== 'user' || typeof question.content !== 'string'
+    || answer.role !== 'assistant' || answer.content.length !== 1 || answer.content[0].type !== 'text') return false;
+  return view.endsWith(`\n${count - 2}+1=user: ${question.content}\n${count - 1}+1=talk: ${answer.content[0].text}\n</chat>`);
+}
+
 /** Keep one completed exchange plus the current run; all other history comes from the view.
  * `status` goes last, after everything cached, so it never moves the cached prefix (see cachePayload). It comes with new input only
  * (the user, a report, a restart note): a call that follows a tool result is the same turn, which already had it. */
