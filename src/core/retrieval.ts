@@ -58,8 +58,12 @@ export function tokenize(text: string): string[] {
   const words = text.toLowerCase().match(/[a-z0-9]+/g);
   if (!words?.length) return [];
   const filtered: string[] = [];
-  for (const w of words) {
-    if (!STOPWORDS.has(w) && w.length > 1) filtered.push(stemToken(w));
+  for (const [i, w] of words.entries()) {
+    if (STOPWORDS.has(w)) continue;
+    if (w.length > 1) filtered.push(stemToken(w));
+    // Keep a numbered item distinct from the same number in an unrelated field.
+    const next = words[i + 1];
+    if (/^[a-z]+$/.test(w) && next && /^\d+$/.test(next)) filtered.push(`${stemToken(w)}:${next}`);
   }
   return filtered.length ? filtered : words.map(stemToken);
 }
@@ -422,6 +426,12 @@ export class RetrievalIndex {
     // Exact case-insensitive substring boost so exact names, error codes, paths, and IDs rank at the top.
     if (needle.length >= 2) {
       const exact = this.memory.search(needle, cap);
+      // A longer question can name an exact item without matching the whole sentence.
+      const numbered = queryTokens.filter(t => t.includes(':'));
+      if (!exact.length && numbered.length) {
+        const index = role === 'user' ? this.userIdx : this.fullIdx;
+        for (const { id } of index.search(numbered, candidateDepth, cap)) exact.push(this.memory.root[id]);
+      }
       exact.slice(0, 40).forEach((entry, rank) => {
         if (role === 'user' && entry.kind !== 'user') return;
         addScore(entry.i, 0.06 + 0.5 / (RRF_K + rank));

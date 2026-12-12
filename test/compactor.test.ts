@@ -241,3 +241,25 @@ test("on Anthropic a leaf's cache marks stay on the view, with the task and its 
   assert.ok(marked.length > 0 && marked.every(block => typeof block.text === 'string' && block.text.includes('0+1|user: an old remembered line')));
   assert.deepEqual(blocks.slice(-2).map(block => [block.type, 'cache_control' in block]), [['text', false], ['image', false]]);
 });
+
+test('Codex compaction keeps low effort and requests Fast only when enabled', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-test-'));
+  const runtime = await ModelRuntime.create({ modelsPath: 'examples/codex.json', modelsStorePath: join(dir, 'models-store.json') });
+  const registry = new ModelRegistry(runtime);
+  let fast = true;
+  const bodies: unknown[] = [];
+  registry.streamSimple = (model, _context, options) => {
+    assert.equal(options?.reasoning, 'low');
+    const payload = { model: model.id, input: ['summary'] };
+    bodies.push(options?.onPayload?.(payload, model) ?? payload);
+    throw new Error('stop before transport');
+  };
+  const compress = createCompressor(registry, () => ({ provider: 'openai-codex', model: 'gpt-6.3-astra', thinking: 'low' }), { fast: () => fast });
+  for (const context of ['', '<chat>\nprevious message\n</chat>']) {
+    await assert.rejects(compress({ context, source: 'a'.repeat(600), part: { l: 1, i: 0 }, images: [] },
+      new AbortController().signal), /stop before transport/);
+    fast = false;
+  }
+  const base = { model: 'gpt-6.3-astra', input: ['summary'] };
+  assert.deepEqual(await Promise.all(bodies), [{ ...base, service_tier: 'priority' }, base]);
+});

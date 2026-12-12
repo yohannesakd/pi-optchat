@@ -2,6 +2,7 @@ import { clampThinkingLevel, isRetryableAssistantError, type Api, type Model } f
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
 import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
 import { createCompressor as compressor, type CompressorOptions } from './core/compactor.ts';
+import { record } from './core/cache.ts';
 import { noteLimits, noteRefusal } from './limits.ts';
 import type { ModelChoice } from './profiles.ts';
 
@@ -15,10 +16,19 @@ export const reasoningFor = (model: Model<Api>, level: ThinkingLevel) => {
  * summary size tolerance. `limits` is the profile's folder where its answers keep the subscription's limits (limits.ts): the
  * headers of each, and the refusal one ends in. */
 export const createCompressor = (registry: ModelRegistry, choice: () => ModelChoice,
-  { limits, ...options }: Omit<CompressorOptions, 'model' | 'retryable' | 'onHeaders'> & { limits?: string } = {}) => compressor({ ...options, retryable: isRetryableAssistantError,
+  { limits, fast, ...options }: Omit<CompressorOptions, 'model' | 'retryable' | 'onHeaders'> & { limits?: string; fast?: () => boolean } = {}) => compressor({ ...options, retryable: isRetryableAssistantError,
   ...limits && { onHeaders: headers => noteLimits(limits, headers), onUsage: reply => { options.onUsage?.(reply); noteRefusal(limits, reply.errorMessage); } },
   model: () => {
     const selected = choice(), model = registry.find(selected.provider, selected.model);
     if (!model) throw new Error(`Compactor model unavailable: ${selected.provider}/${selected.model}. Use /optchat model.`);
-    return { model, reasoning: reasoningFor(model, selected.thinking), stream: (model, context, options) => registry.streamSimple(model, context, options) };
+    const priority = model.provider === 'openai-codex' && model.api === 'openai-codex-responses' && fast?.();
+    return { model, reasoning: reasoningFor(model, selected.thinking), stream: (model, context, options) =>
+      registry.streamSimple(model, context, priority ? {
+        ...options,
+        onPayload: async (payload, model) => {
+          const body = await options?.onPayload?.(payload, model) ?? payload;
+          if (!record(body)) throw new Error('Invalid Codex request body.');
+          return { ...body, service_tier: 'priority' };
+        },
+      } : options) };
   } });

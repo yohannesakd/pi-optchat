@@ -305,7 +305,7 @@ export default function optchat(pi: ExtensionAPI) {
       const memDir = memoryDirectory(dir);
       const memory = await Memory.open(memDir, createCompressor(ctx.modelRegistry, () => config.compactor, { onUsage: message => {
         usage.compression(message, 'compactor', sessionId);
-      }, limits: dir, accepted: () => config.summaryAcceptBytes }), {
+      }, limits: dir, fast: () => config.codexFastCompaction, accepted: () => config.summaryAcceptBytes }), {
         warn: warning => ctx.ui.notify(warning, 'error'),
         jobs: config.jobs,
         arity: config.treeArity,
@@ -771,7 +771,7 @@ export default function optchat(pi: ExtensionAPI) {
       if (!closed) { await a.memory.close(); closed = true; }
       const compress = createCompressor(ctx.modelRegistry, () => model ?? a.config.compactor, { onUsage: message => {
         a.usage.compression(message, 'import', ctx.sessionManager.getSessionId());
-      }, limits: a.dir, accepted: () => a.config.summaryAcceptBytes });
+      }, limits: a.dir, fast: () => a.config.codexFastCompaction, accepted: () => a.config.summaryAcceptBytes });
       const completed = await start.follow(job, (signal, progress) => importRun = runImport(a.dir, compress, signal, a.config.jobs, progress, { arity: a.config.treeArity, contextFreeMerges: a.config.contextFreeMerges }), signal);
       ctx.ui.notify(completed ? `Imported ${job.added} messages into ${a.name}. Previous memory retained at ${job.previous === '.' ? a.dir : join(a.dir, job.previous)}.`
         : 'Import paused. Use /optchat import to resume. Other profiles remain available.', 'info');

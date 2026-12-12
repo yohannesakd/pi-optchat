@@ -27,6 +27,30 @@ Web access is not bundled. Subagents load the Pi extensions you have installed (
 
 To uninstall, run `pi remove git:github.com/jonaslsaa/pi-optchat`. Profile data is kept.
 
+## Codex subscription from this checkout
+
+Use Pi’s `/login` to select OpenAI Codex. The launcher uses Pi’s ChatGPT subscription login.
+
+```sh
+npm run setup:codex
+npm run codex
+```
+
+Setup adds GPT-6.3 Astra to Pi’s model catalog if missing. It preserves existing profiles and creates `codex` if needed.
+If you already configured the Codex provider, merge the missing model from [codex.json](examples/codex.json) into its model list.
+The launcher loads this checkout with extension discovery disabled.
+
+The new profile uses Astra medium for chat and subagents. It requests low effort and Fast mode for summaries and imports.
+Fast mode increases usage. Turn off **Codex Fast compaction** in `/optchat settings` to use standard speed.
+Each parent summarizes eight children without resending the chat. Originals remain available through `zoom`.
+Enable **Memory search** for local ranked retrieval.
+
+`npm run bench:codex` uses real subscription capacity in a temporary profile.
+It builds a tree over 320 synthetic records and asks 96 questions with message IDs.
+It checks exact answers, reopens the log, and tests ranked retrieval without message IDs.
+The cache check requires at least 95% of all input tokens to come from cache, including setup summaries and cold requests.
+See the [benchmark results](docs/codex-benchmark.md). The estimate uses [OpenAI API rates](https://developers.openai.com/api/docs/pricing) at the requested tiers. Subscription charges can differ.
+
 ## Quick start
 
 1. Restart Pi.

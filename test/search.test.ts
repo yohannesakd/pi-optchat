@@ -48,3 +48,15 @@ test('a search hit names the view line that holds it, so the agent can zoom from
     assert.deepEqual(ids, ['7', '6', '5', '4', '3 (in 0+4)', '2 (in 0+4)', '1 (in 0+4)', '0 (in 0+4)']);
   } finally { await memory.close(); removeDir(dir); }
 });
+
+test('ranked search distinguishes numbered items from the same numbers in other fields', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oc-numbered-'));
+  const memory = new Memory(dir, async () => 'summary');
+  try {
+    for (let i = 0; i < 32; i++) memory.append('user', `Ticket ${i} in queue ${31-i}. Release label red. Batch ${31-i}.`);
+    for (const id of [3, 17]) {
+      const first = memory.retrieval.search(`ticket ${id} release label`)[0];
+      assert.equal(first.entry.i, id);
+    }
+  } finally { await memory.close(); removeDir(dir); }
+});
