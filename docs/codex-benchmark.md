@@ -1,5 +1,34 @@
 # Codex memory benchmark
 
+## Codex continuation in Pi
+
+Two runs started from separate copies of the same 5,000-turn synthetic history. Each copy had 11,000 original records.
+Each run used a live Pi session with GPT-6 Luna and reasoning off for both chat and compaction.
+The synthetic history was generated in advance. These measurements cover the 60 new turns in each run.
+
+Each of six rounds started with a bug report, a follow-up, a call to a simulated build tool, a multiline code review and a reviewer change.
+Three questions tested the live conversation. Two tested the saved history. Questions named the project without giving a message number.
+The scorer compared each trimmed reply with the expected value. Both runs used the same questions.
+
+| Transport setting | Exact answers | Main input cached | Main after first request | Combined input cached | API estimate |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cached WebSocket | 30/30 | 96.14% | 97.42% | 94.986% | $0.02502 |
+| Pi default (auto) | 30/30 | 97.86% | 99.16% | 97.12% | $0.02165 |
+
+Both runs sent 64 incremental requests and two full requests over one WebSocket, with no retries.
+The first run also had a cold read on turn 13. The logs do not establish why.
+Both runs preserved all 11,000 originals and the six new reports. The first run preceded the final search and previous-exchange limit checks.
+The results cannot establish a transport advantage or a minimum cache rate.
+
+In the default run, Pi recorded 1,538,560 cached input tokens, 45,642 uncached input tokens and 3,400 output tokens.
+Of the 13,227 compactor input tokens, only 1,152 were cached.
+The estimates use the Pi ledger and exclude the cost of generating the saved history.
+
+An offline check looked up five fields on each of 500 projects in the saved history.
+All 2,500 answers appeared in their original records in the view or in the selected excerpts.
+All 500 report queries ranked the correct tool output first. This checks retrieval alone.
+Use [the walkthrough](../README.md#watch-a-memory-test) for a shorter live example that starts with empty memory.
+
 ## Conversation endurance
 
 On 12 December 2026, Astra answered 30/30 recall questions correctly in one 500-turn run lasting 32 minutes 45 seconds.

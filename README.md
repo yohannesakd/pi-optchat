@@ -53,7 +53,26 @@ With search enabled and older messages folded, a short user question can also br
 This step ranks the question up to the first question mark against the local message index. The chat model receives the passages as historical data.
 When the exact previous question and answer already end the view, Codex omits the duplicate exchange.
 Codex can use up to 16 KB of unused previous-exchange space to keep appending to the same prefix across a tree fold.
-This affects the live prompt only. The saved tree and its 128 KB view budget stay unchanged.
+With **Previous exchange** on, Codex keeps the same memory text and appends complete exchanges, including successful tool calls and results.
+The next question can include new evidence after that prefix. For questions about reports, search favors original tool output.
+The live history must fit in the 128 KB view plus the previous-exchange allowance (up to 16 KB).
+A new branch or session, an interruption, images, steering, failed tools or a context refresh cause Pi to rebuild from memory.
+The saved tree stays unchanged. Provider cache reuse can vary even when the prefix matches.
+
+### Watch a memory test
+
+Run `npm run bench:memory` for a 15-turn live walkthrough with Luna and reasoning off in a temporary profile.
+It uses your Codex subscription. It prints each user message, tool call, result and reply.
+The first ten turns cover a calendar bug, a simulated build report, a code review and a change of reviewer.
+Five follow-ups ask for exact values without message numbers. Only the scorer gets the answer key.
+The runner trims surrounding whitespace and compares the entire reply, including capitalization.
+It exits with an error on a miss. Keep the directory it prints.
+
+Run `npm run bench:replay -- /path/to/benchmark-directory` to inspect the saved turns without model calls.
+The replay checks the prompts and replies against the original log and prints the expected and actual answers.
+It also reads completed 500-turn endurance runs. The short walkthrough checks the conversation flow. It may never fill the memory view.
+
+### Longer benchmarks
 
 `npm run bench:codex` uses real subscription capacity in a temporary profile.
 It builds a tree over 320 synthetic records and asks 96 questions with message IDs.
@@ -90,7 +109,7 @@ Details, errors and join rules: [docs/connected-windows.md](docs/connected-windo
 
 - Every message is logged and becomes one line: a short one (up to 512 bytes) word for word, a longer one summarized by the compactor model to about 512 bytes (up to 640 with the default Summary size tolerance).
 - Pairs of lines merge into a binary tree of summaries: recent lines cover one message each, older lines cover more.
-- Each turn starts from a fresh context: the memory view (the tree's lines, up to 128,000 bytes), your previous exchange, and your new message.
+- By default a turn starts from the memory view (up to 128,000 bytes), your previous exchange and your new message. [Codex](#codex-subscription-from-this-checkout) can also keep recent complete exchanges within the same budget.
 - When the view passes 128,000 bytes, lines merge in one batch down to 64,000, so between merges it only grows at the end and each turn reads the last one's view from the cache.
 - The agent reads originals with `zoom` (open a line into the two it was made from, or a message in full) and `date`.
 

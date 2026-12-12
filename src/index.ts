@@ -6,6 +6,7 @@ import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { parseArgs, parseSessionEntries, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext, type CustomEntry, type FileEntry, type SessionStartEvent } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
+import { CodexContext } from './codex-context.ts';
 import { Memory } from './memory.ts';
 import { atomicWrite, storeFor } from './store.ts';
 import { createCompressor } from './compactor.ts';
@@ -78,6 +79,7 @@ export default function optchat(pi: ExtensionAPI) {
   let rpcWindow: Awaited<ReturnType<typeof openRemoteWindow>> | undefined;
   let closeWindows: (() => Promise<void>) | undefined;
   let recovery: Promise<void> | undefined;
+  const continuation = new CodexContext();
   let run: AgentMessage[] = [];
   let previous: ReturnType<typeof previousExchange> = [];
   let logged = 0;
@@ -154,6 +156,12 @@ export default function optchat(pi: ExtensionAPI) {
   let restoring = false, restored: ModelChoice | undefined;
   const sameChoice = (a: ModelChoice | undefined, b: ModelChoice) => a?.provider === b.provider && a.model === b.model && a.thinking === b.thinking;
   const mainChoice = ({ model }: ExtensionContext): ModelChoice | undefined => model && { provider: model.provider, model: model.id, thinking: pi.getThinkingLevel() };
+  function position(ctx: ExtensionContext) {
+    if (!active || fault || stopping || ctx.model?.api !== 'openai-codex-responses' || !active.config.previousExchange) return;
+    const { memory, config } = active;
+    return { memory, count: memory.root.length, session: ctx.sessionManager.getSessionId(), leaf: ctx.sessionManager.getLeafId(),
+      settings: JSON.stringify([mainChoice(ctx), config.memorySearch, config.previousExchangeKB]) };
+  }
   const rememberMain = (ctx: ExtensionContext) => {
     // Read Pi's state, not the event: a model switch reports its thinking level before the model, and a late handler sees where both ended up.
     const a = active, main = mainChoice(ctx);
@@ -252,6 +260,7 @@ export default function optchat(pi: ExtensionAPI) {
       await old.memory.close(); await checkpoints;
     } finally {
       await old.memory.close(); await old.unlock(); active = undefined;
+      continuation.reset();
       run = []; previous = []; logged = 0; keep = 0; view = undefined; searchCutoff = undefined; runStarted = false; receipts.clear(); idle = () => true;
       untitle?.(); untitle = undefined; title.clear(); working = false;
       unstatus?.(); unstatus = undefined;
@@ -381,6 +390,7 @@ export default function optchat(pi: ExtensionAPI) {
     }
   };
   pi.on('session_start', async (event, ctx) => {
+    continuation.reset();
     stopping = false;
     const entries = ctx.sessionManager.getEntries(), boundName = boundProfile(entries);
     // A session with conversation in it belongs to its profile. One that is only bound (a fresh `/optchat profile` session) may still pick another.
@@ -517,6 +527,7 @@ export default function optchat(pi: ExtensionAPI) {
     const a = active;
     flush(); run = []; logged = 0; keep = 0; view = undefined; searchCutoff = undefined; runStarted = true; wake = event.messageType === 'custom';
     previous = a.config.previousExchange ? previousExchange(ctx.sessionManager.getBranch(), a.config.previousExchangeKB * 1000) : [];
+    continuation.start(event.messageType === 'user' ? position(ctx) : undefined, previous.length > 0);
     pi.appendEntry(RUN_BOUNDARY, { state: 'start' });
     // Pi's own prompt sections (AGENTS.md files, skills, cwd) stay; the profile's instructions go last.
     syncSearch(a.config);
@@ -578,10 +589,10 @@ export default function optchat(pi: ExtensionAPI) {
       const a = required();
       if (importing || pendingImport(a.dir)) throw new Error('Profile is unavailable while importing.');
       if (fault) throw new Error(fault);
+      const allowance = a.config.previousExchange ? Math.min(PREVIOUS_EXCHANGE, a.config.previousExchangeKB * 1000) : 0;
       const captureView = () => {
         viewCount = a.memory.root.length;
         if (ctx.model?.api !== 'openai-codex-responses') return a.memory.render();
-        const allowance = a.config.previousExchange ? Math.min(PREVIOUS_EXCHANGE, a.config.previousExchangeKB * 1000) : 0;
         const used = previous.reduce((n, m) => n + Buffer.byteLength(textContent(m.content)), 0);
         return a.memory.renderCodex(Math.max(0, allowance - used));
       };
@@ -613,8 +624,12 @@ export default function optchat(pi: ExtensionAPI) {
       }
       // Built on every call, unlike the view, so it is never out of date; it goes last, after everything cached.
       const continuity = exchangeInView(view, previous, viewCount) ? [] : previous;
-      return { messages: buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view + passage, ctx.getSystemPrompt(), continuity, atWork(a.children.working)) };
+      const status = atWork(a.children.working);
+      const messages = buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view + passage, ctx.getSystemPrompt(), continuity, status);
+      if (keep || status || ctx.signal?.aborted || ctx.model?.api !== 'openai-codex-responses') continuation.reset();
+      return { messages: continuation.request(messages, run, passage, allowance) };
     } catch (error) {
+      continuation.reset();
       // Pi catches extension errors. Explicitly abort so it cannot fall back to old context.
       ctx.abort();
       try { flush(); } catch (persistenceError) { fault = errorText(persistenceError); }
@@ -646,7 +661,10 @@ export default function optchat(pi: ExtensionAPI) {
     try { flush(); active?.inbox.dropReturned(); } catch (error) { fault = errorText(error); ctx.ui.notify(fault, 'error'); }
     // A report steered into this run that never reached it (Esc or a dequeue cleared Pi's queue) is sent again, now as its own turn.
     if (active && !fault && !stopping) for (const r of reports) if (r.steered && !r.batch) sendReport(r);
-    if (runStarted) pi.appendEntry(RUN_BOUNDARY, { state: 'end' });
+    if (runStarted) {
+      pi.appendEntry(RUN_BOUNDARY, { state: 'end' });
+      continuation.finish(ctx.signal?.aborted ? undefined : position(ctx), run);
+    }
     searchCutoff = undefined;
     runStarted = false; status(ctx);
     working = false; showTitle(ctx);

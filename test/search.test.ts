@@ -160,3 +160,23 @@ test('question lookup keeps supporting evidence when past questions share the re
     assert.equal(memory.retrieval.questionPassage(view, question + ' Give digits only.'), result);
   } finally { await memory.close(); removeDir(dir); }
 });
+
+test('report queries recover the original tool output despite later questions and respect scope', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oc-report-'));
+  const memory = new Memory(dir, async () => 'talk: summary');
+  try {
+    memory.append('user', 'Project panel8 reviewer was Maria.');
+    memory.append('echo', 'build_report: panel8 Trace ID XYZ');
+    memory.append('user', 'Correction for panel8. Reviewer John takes over.');
+    memory.append('echo', 'build_report: panel80 Trace ID ABC');
+    const question = 'Which trace ID did the panel8 build return?';
+    for (let i = 0; i < 12; i++) memory.append('user', question);
+    const folded = '<chat>\n0+16|summary\n</chat>';
+    assert.match(memory.retrieval.questionPassage(folded, question), /XYZ/);
+    assert.match(memory.retrieval.questionPassage(folded, 'Who was the original reviewer of panel8?'), /Maria/);
+    assert.match(memory.retrieval.questionPassage(folded, 'Who took over after the correction for panel8?'), /John/);
+    assert.equal(memory.retrieval.search(question)[0].entry.i, 1);
+    assert.equal(memory.retrieval.search(question, { role: 'user' })[0].entry.kind, 'user');
+    assert.equal(memory.retrieval.search(question, { before: 1 })[0].entry.i, 0);
+  } finally { await memory.close(); removeDir(dir); }
+});

@@ -67,3 +67,16 @@ function sprint(i: number): Turn[] {
 }
 
 export const workload = subjects.flatMap((_, i) => checkpoints.includes((i + 1) * 10) ? checks((i + 1) * 10) : sprint(i));
+
+// A short live walkthrough. Expected values are computed locally and never included in the question.
+export function walkthrough(): Turn[] {
+  const followup = (source: number, question: string, answer: string) => ({
+    source, prompt: question + ' Reply with only the exact value, without units or punctuation.', answer,
+  });
+  return [...sprint(0),
+    followup(1, 'Which release label did I give calendar?', code(0, 'release')),
+    followup(3, 'Which trace ID did the calendar build return?', code(0, 'trace')),
+    followup(5, 'What debounce interval in milliseconds did I paste for calendar?', String(delay(0))),
+    followup(8, 'Who owns the review of calendar now?', team(0, true)),
+    followup(1, 'Who was the original calendar reviewer?', team(0))];
+}
