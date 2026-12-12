@@ -1,5 +1,62 @@
 # Codex memory benchmark
 
+## Conversation endurance
+
+On 12 December 2026, Astra answered 30/30 recall questions correctly in one 500-turn run lasting 32 minutes 45 seconds.
+The combined cache rate missed both 95% and 99%. [Audit totals](codex-endurance.json) include cold starts, tool calls and summaries.
+
+| Through turn | New exact answers | Saved records | Merged lines in view | Astra cache | Combined cache | API estimate |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 10/10 | 250 | 0 | 89.78% | 86.85% | $1.16 |
+| 200 | 10/10 | 497 | 0 | 92.90% | 90.71% | $3.10 |
+| 500 | 10/10 | 1,220 | 94 | 93.97% | 92.65% | $11.72 |
+
+At turn 490, six source records for the final questions were already in groups of 64 records per summary.
+The oldest came from turn 21. The final ten questions used five searches and five zooms.
+The fresh process recovered 500 prompts, 500 final replies and 47 expected reports. All 1,220 records opened through zoom.
+The view was ready with no pending leaves. One higher-level merge remained pending when the run ended.
+
+Standalone search ranked the original report first in 0/47 queries and in the first eight results in 22/47.
+Earlier questions with similar wording appeared above original reports. This limits confidence in recall on other workloads.
+This run used short scripted turns. It did not test months of use, idle periods, machine failures or large repository outputs.
+
+### Transport and cost
+
+During turns 201–490, Astra reused 96.50% of input. The combined rate for that interval was 95.40%.
+At turns 331 and 485, the shared request prefix dropped below 8% when the live context shortened.
+At turn 370, more than 99% of bytes matched the previous request, yet Astra reported zero cached tokens.
+The last session reused one WebSocket for all 20 requests and kept the same cache key.
+It shared 98.84% of logical bytes after its first request, but 11 requests reported no cached tokens.
+That session reused only 44.43% of Astra input and cost $1.92. The traces cannot establish the provider’s reason.
+Across the run, Pi recorded three WebSocket failures, 301 fallback requests and three automatic retries.
+
+Astra used 12,691,548 input tokens (11,925,760 cached) and 19,888 output tokens, equivalent to $11.6921.
+Luna used 180,654 input tokens (none cached) and 27,302 output tokens, equivalent to $0.0317.
+These estimates use the [profile rates](#luna-compactor-baseline). They do not measure subscription charges.
+
+### Repeat the conversation test
+
+Run `npm run bench:endurance` with the Codex subscription configured. This uses Astra medium for chat and Luna low for summaries.
+The benchmark keeps its temporary directory. In a separate process, run `npm run bench:endurance:audit -- /path/to/benchmark-directory`.
+The audit reads the local files and makes no model calls.
+
+The script alternates 47 ten-turn coding discussions with three sets of ten recall questions.
+Each discussion includes follow-ups, a code review, a change of owner and a simulated UI test report.
+The model generates real replies. The report tool can read only the current run.
+The model can use zoom, ranked search and the usual automatic lookup after the view folds.
+The questions give no memory addresses or retrieval instructions.
+
+One Node process opens six Pi sessions over one disk profile. The sessions end at turns 90, 100, 190, 200, 490 and 500.
+Each set of questions starts with a fresh Pi history. Each set tests six early facts and four recent ones.
+Three questions per set require a value from a tool result. Scoring requires an exact match after trimming whitespace.
+The other 470 turns generate history. The benchmark does not grade the coding advice.
+
+After each session, the runner compares earlier original messages with their previous contents.
+The offline audit checks all prompts, final replies and expected tool reports against the log.
+It also reads every original through zoom and compares the reopened view size and merged line count with the last checkpoint.
+The separate search check ranks each original build report by subject and trace ID field name across the final history.
+It includes later questions and answers in the index. It does not supply the trace ID value.
+
 ## Codex prefix and retrieval changes
 
 Tests on 12 December 2026 used GPT-6.3 Astra medium and GPT-6 Luna low through Pi. The baseline was `4f24dec`.

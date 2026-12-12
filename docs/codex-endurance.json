@@ -1,0 +1,489 @@
+{
+  "failed": [],
+  "missing": [],
+  "tree": {
+    "nodes": 1392,
+    "arity": 8,
+    "pendingLeaves": 0,
+    "pendingNodes": 1,
+    "viewReady": true
+  },
+  "reportSearch": {
+    "queries": 47,
+    "first": 0,
+    "firstPage": 22,
+    "pageSize": 8
+  },
+  "stages": [
+    {
+      "start": 0,
+      "end": 90,
+      "records": 220,
+      "bytes": 37386,
+      "viewBytes": 40132,
+      "mergedLines": 0,
+      "elapsedMs": 330778,
+      "reports": 9,
+      "medianMs": 3394,
+      "retries": 0,
+      "tools": {
+        "search": 1,
+        "build_report": 10,
+        "zoom": 9
+      },
+      "keyChanges": 0,
+      "sharedByteFraction": 0.9665430798356629,
+      "keyed": 110,
+      "fullRequests": 72,
+      "deltaRequests": 16,
+      "websocketFailures": 1,
+      "wsRequests": 88,
+      "reusedConnections": 87,
+      "fallbacks": 23,
+      "main": {
+        "calls": 110,
+        "input": 677953,
+        "cached": 606336,
+        "output": 3771,
+        "cold": 6,
+        "reuse": 0.8943628835627249,
+        "usd": 0.9663104000000002
+      },
+      "warmMain": {
+        "calls": 109,
+        "input": 676402,
+        "cached": 606336,
+        "output": 3745,
+        "cold": 5,
+        "reuse": 0.8964136711600498,
+        "usd": 0.9528624000000001
+      },
+      "compactor": {
+        "calls": 39,
+        "input": 26691,
+        "cached": 0,
+        "output": 4132,
+        "cold": 39,
+        "reuse": 0,
+        "usd": 0.004735100000000001
+      },
+      "cumulative": {
+        "calls": 149,
+        "input": 704644,
+        "cached": 606336,
+        "output": 7903,
+        "cold": 45,
+        "reuse": 0.8604855785332736,
+        "usd": 0.9710455000000003
+      },
+      "cumulativeMain": {
+        "calls": 110,
+        "input": 677953,
+        "cached": 606336,
+        "output": 3771,
+        "cold": 6,
+        "reuse": 0.8943628835627249,
+        "usd": 0.9663104000000002
+      },
+      "sources": [],
+      "correct": 0,
+      "probes": 0
+    },
+    {
+      "start": 90,
+      "end": 100,
+      "records": 250,
+      "bytes": 40748,
+      "viewBytes": 43884,
+      "mergedLines": 0,
+      "elapsedMs": 364186,
+      "reports": 9,
+      "medianMs": 3278,
+      "retries": 0,
+      "tools": {
+        "zoom": 5
+      },
+      "keyChanges": 0,
+      "sharedByteFraction": 0.9846817871632225,
+      "keyed": 15,
+      "fullRequests": 10,
+      "deltaRequests": 5,
+      "websocketFailures": 0,
+      "wsRequests": 15,
+      "reusedConnections": 14,
+      "fallbacks": 0,
+      "main": {
+        "calls": 15,
+        "input": 170058,
+        "cached": 155008,
+        "output": 154,
+        "cold": 1,
+        "reuse": 0.9115007820861118,
+        "usd": 0.1885632
+      },
+      "warmMain": {
+        "calls": 14,
+        "input": 159213,
+        "cached": 155008,
+        "output": 146,
+        "cold": 0,
+        "reuse": 0.9735888401072776,
+        "usd": 0.1014832
+      },
+      "compactor": {
+        "calls": 4,
+        "input": 1947,
+        "cached": 0,
+        "output": 347,
+        "cold": 4,
+        "reuse": 0,
+        "usd": 0.0003682
+      },
+      "cumulative": {
+        "calls": 168,
+        "input": 876649,
+        "cached": 761344,
+        "output": 8404,
+        "cold": 50,
+        "reuse": 0.8684707334406359,
+        "usd": 1.1599769000000004
+      },
+      "cumulativeMain": {
+        "calls": 125,
+        "input": 848011,
+        "cached": 761344,
+        "output": 3925,
+        "cold": 7,
+        "reuse": 0.8977996747683697,
+        "usd": 1.1548736000000004
+      },
+      "sources": [
+        1,
+        33,
+        68,
+        31,
+        5,
+        63,
+        61,
+        73,
+        88,
+        85
+      ],
+      "correct": 10,
+      "probes": 10
+    },
+    {
+      "start": 100,
+      "end": 190,
+      "records": 467,
+      "bytes": 77739,
+      "viewBytes": 83678,
+      "mergedLines": 0,
+      "elapsedMs": 772807,
+      "reports": 18,
+      "medianMs": 3358,
+      "retries": 1,
+      "tools": {
+        "build_report": 9,
+        "zoom": 9
+      },
+      "keyChanges": 0,
+      "sharedByteFraction": 0.9873383059942137,
+      "keyed": 109,
+      "fullRequests": 64,
+      "deltaRequests": 13,
+      "websocketFailures": 1,
+      "wsRequests": 77,
+      "reusedConnections": 76,
+      "fallbacks": 32,
+      "main": {
+        "calls": 109,
+        "input": 1778561,
+        "cached": 1681024,
+        "output": 3695,
+        "cold": 4,
+        "reuse": 0.9451595981245513,
+        "usd": 1.6005056000000002
+      },
+      "warmMain": {
+        "calls": 108,
+        "input": 1766689,
+        "cached": 1681024,
+        "output": 3666,
+        "cold": 3,
+        "reuse": 0.9515109903327638,
+        "usd": 1.5043696
+      },
+      "compactor": {
+        "calls": 44,
+        "input": 41020,
+        "cached": 0,
+        "output": 5845,
+        "cold": 44,
+        "reuse": 0,
+        "usd": 0.0070245
+      },
+      "cumulative": {
+        "calls": 321,
+        "input": 2696230,
+        "cached": 2442368,
+        "output": 17944,
+        "cold": 98,
+        "reuse": 0.9058455695545261,
+        "usd": 2.767506999999999
+      },
+      "cumulativeMain": {
+        "calls": 234,
+        "input": 2626572,
+        "cached": 2442368,
+        "output": 7620,
+        "cold": 11,
+        "reuse": 0.9298690460417609,
+        "usd": 2.7553792
+      },
+      "sources": [],
+      "correct": 0,
+      "probes": 0
+    },
+    {
+      "start": 190,
+      "end": 200,
+      "records": 497,
+      "bytes": 81128,
+      "viewBytes": 87457,
+      "mergedLines": 0,
+      "elapsedMs": 819764,
+      "reports": 18,
+      "medianMs": 4383.5,
+      "retries": 0,
+      "tools": {
+        "zoom": 5
+      },
+      "keyChanges": 0,
+      "sharedByteFraction": 0.9918214522367766,
+      "keyed": 15,
+      "fullRequests": 10,
+      "deltaRequests": 5,
+      "websocketFailures": 0,
+      "wsRequests": 15,
+      "reusedConnections": 14,
+      "fallbacks": 0,
+      "main": {
+        "calls": 15,
+        "input": 323648,
+        "cached": 298240,
+        "output": 162,
+        "cold": 1,
+        "reuse": 0.9214949574846747,
+        "usd": 0.32904
+      },
+      "warmMain": {
+        "calls": 14,
+        "input": 302569,
+        "cached": 298240,
+        "output": 151,
+        "cold": 0,
+        "reuse": 0.9856925197227739,
+        "usd": 0.15996800000000003
+      },
+      "compactor": {
+        "calls": 4,
+        "input": 1476,
+        "cached": 0,
+        "output": 172,
+        "cold": 4,
+        "reuse": 0,
+        "usd": 0.0002336
+      },
+      "cumulative": {
+        "calls": 340,
+        "input": 3021354,
+        "cached": 2740608,
+        "output": 18278,
+        "cold": 103,
+        "reuse": 0.9070794087683867,
+        "usd": 3.096780599999999
+      },
+      "cumulativeMain": {
+        "calls": 249,
+        "input": 2950220,
+        "cached": 2740608,
+        "output": 7782,
+        "cold": 12,
+        "reuse": 0.9289503833612408,
+        "usd": 3.0844192
+      },
+      "sources": [
+        11,
+        43,
+        78,
+        41,
+        15,
+        73,
+        161,
+        173,
+        188,
+        185
+      ],
+      "correct": 10,
+      "probes": 10
+    },
+    {
+      "start": 200,
+      "end": 490,
+      "records": 1180,
+      "bytes": 195928,
+      "viewBytes": 82455,
+      "mergedLines": 94,
+      "elapsedMs": 1908643,
+      "reports": 47,
+      "medianMs": 3416,
+      "retries": 2,
+      "tools": {
+        "build_report": 29,
+        "zoom": 21
+      },
+      "keyChanges": 0,
+      "sharedByteFraction": 0.9885332430637134,
+      "keyed": 342,
+      "fullRequests": 81,
+      "deltaRequests": 15,
+      "websocketFailures": 1,
+      "wsRequests": 96,
+      "reusedConnections": 95,
+      "fallbacks": 246,
+      "main": {
+        "calls": 342,
+        "input": 9328510,
+        "cached": 9001728,
+        "output": 11801,
+        "cold": 10,
+        "reuse": 0.9649695396156514,
+        "usd": 6.6869872
+      },
+      "warmMain": {
+        "calls": 341,
+        "input": 9306393,
+        "cached": 9001728,
+        "output": 11767,
+        "cold": 9,
+        "reuse": 0.9672628267471619,
+        "usd": 6.5086912
+      },
+      "compactor": {
+        "calls": 134,
+        "input": 106883,
+        "cached": 0,
+        "output": 16583,
+        "cold": 134,
+        "reuse": 0,
+        "usd": 0.018979799999999995
+      },
+      "cumulative": {
+        "calls": 816,
+        "input": 12456747,
+        "cached": 11742336,
+        "output": 46662,
+        "cold": 247,
+        "reuse": 0.9426486706360818,
+        "usd": 9.802747599999996
+      },
+      "cumulativeMain": {
+        "calls": 591,
+        "input": 12278730,
+        "cached": 11742336,
+        "output": 19583,
+        "cold": 22,
+        "reuse": 0.9563151889486942,
+        "usd": 9.771406400000004
+      },
+      "sources": [],
+      "correct": 0,
+      "probes": 0
+    },
+    {
+      "start": 490,
+      "end": 500,
+      "records": 1220,
+      "bytes": 201419,
+      "viewBytes": 87992,
+      "mergedLines": 94,
+      "elapsedMs": 1965317,
+      "reports": 47,
+      "medianMs": 5416.5,
+      "retries": 0,
+      "tools": {
+        "search": 5,
+        "zoom": 5
+      },
+      "keyChanges": 0,
+      "sharedByteFraction": 0.9884408481390804,
+      "keyed": 20,
+      "fullRequests": 10,
+      "deltaRequests": 10,
+      "websocketFailures": 0,
+      "wsRequests": 20,
+      "reusedConnections": 19,
+      "fallbacks": 0,
+      "main": {
+        "calls": 20,
+        "input": 412818,
+        "cached": 183424,
+        "output": 305,
+        "cold": 11,
+        "reuse": 0.4443217107781153,
+        "usd": 1.9207215999999998
+      },
+      "warmMain": {
+        "calls": 19,
+        "input": 393004,
+        "cached": 183424,
+        "output": 273,
+        "cold": 10,
+        "reuse": 0.4667229850077862,
+        "usd": 1.7609295999999999
+      },
+      "compactor": {
+        "calls": 6,
+        "input": 2637,
+        "cached": 0,
+        "output": 223,
+        "cold": 6,
+        "reuse": 0,
+        "usd": 0.0003752
+      },
+      "cumulative": {
+        "calls": 842,
+        "input": 12872202,
+        "cached": 11925760,
+        "output": 47190,
+        "cold": 264,
+        "reuse": 0.926473963040667,
+        "usd": 11.723844399999992
+      },
+      "cumulativeMain": {
+        "calls": 611,
+        "input": 12691548,
+        "cached": 11925760,
+        "output": 19888,
+        "cold": 33,
+        "reuse": 0.9396615763498669,
+        "usd": 11.692128000000002
+      },
+      "sources": [
+        21,
+        53,
+        58,
+        51,
+        25,
+        83,
+        461,
+        473,
+        488,
+        485
+      ],
+      "correct": 10,
+      "probes": 10
+    }
+  ]
+}

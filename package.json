@@ -31,6 +31,8 @@
     "test": "tsx --import ./test/support.ts --test test/*.test.ts",
     "test:live": "tsx test/live.ts",
     "bench:codex": "tsx test/codex-live.ts",
+    "bench:endurance": "tsx test/codex-endurance.ts",
+    "bench:endurance:audit": "tsx test/endurance-audit.ts",
     "setup:codex": "tsx examples/setup-codex.ts",
     "codex": "pi --no-extensions -e ./src/index.ts --optchat-profile codex --model openai-codex/gpt-6.3-astra:medium"
   },

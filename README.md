@@ -66,6 +66,10 @@ Use `npm run bench:codex -- replay /path/to/replay.json` for [unguided coding re
 Set `BENCH_TRACE=1` to print per-request prefix lengths in bytes. The benchmark reports Pi’s API cost estimate per model. The subscription bill can differ.
 Failed runs retain the temporary profile. See the [benchmark results](docs/codex-benchmark.md).
 
+For a [500-turn conversation](docs/codex-benchmark.md#conversation-endurance), run `npm run bench:endurance` with a Codex subscription.
+This uses live models and saves a temporary profile. Keep the printed directory for offline verification.
+Run `npm run bench:endurance:audit -- /path/to/benchmark-directory` to check the saved conversation without further model calls.
+
 ## Quick start
 
 1. Restart Pi.
