@@ -32,6 +32,7 @@
     "test:live": "tsx test/live.ts",
     "bench:codex": "tsx test/codex-live.ts",
     "bench:projects": "tsx test/project-live.ts",
+    "bench:projects:audit": "tsx test/project-audit.ts",
     "bench:memory": "tsx test/codex-endurance.ts --walkthrough",
     "bench:replay": "tsx test/replay.ts",
     "bench:endurance": "tsx test/codex-endurance.ts",
