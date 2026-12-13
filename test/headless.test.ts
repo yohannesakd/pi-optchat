@@ -1,10 +1,11 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createAssistantMessageEventStream, getCurrentSystemMessage, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage } from '@earendil-works/pi-ai';
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionFactory, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
+import t3 from '../t3.ts';
 import optchat from '../src/index.ts';
 import { readLimits } from '../src/limits.ts';
 import { createProfile, lastProfile, loadConfig, lockProfile, profilePath, rememberProfile, saveConfig } from '../src/profiles.ts';
@@ -28,7 +29,7 @@ for (const name of ['work', 'personal']) {
 rememberProfile('personal');
 
 /** A headless Pi (print or RPC) whose model answers "OK to: <prompt>" and records what each call was sent. */
-async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?: string; connect?: string; agent?: string; hold?: Promise<void>; earlier?: ExtensionFactory; later?: ExtensionFactory; tools?: string[]; answer?: string; headers?: Record<string, string>; error?: string } = {}) {
+async function headless(mode: 'print' | 'rpc', options: { extension?: ExtensionFactory; flag?: string; bound?: string; connect?: string; agent?: string; hold?: Promise<void>; earlier?: ExtensionFactory; later?: ExtensionFactory; tools?: string[]; answer?: string; headers?: Record<string, string>; error?: string } = {}) {
   const dir = mkdtempSync(join(root, 's-'));
   const sent: string[] = [], errors: string[] = [];
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
@@ -53,7 +54,7 @@ async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?:
   });
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: 'off', retry: { enabled: false } });
   const loader = new DefaultResourceLoader({ cwd: dir, agentDir: join(dir, 'agent'), settingsManager,
-    noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [...options.earlier ? [options.earlier] : [], optchat, ...options.later ? [options.later] : []] });
+    noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [...options.earlier ? [options.earlier] : [], options.extension ?? optchat, ...options.later ? [options.later] : []] });
   await loader.reload();
   const manager = SessionManager.create(dir, join(dir, 'sessions'));
   if (options.bound) manager.appendCustomEntry('optchat.profile', { name: options.bound });
@@ -63,7 +64,10 @@ async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?:
   if (options.connect) session.extensionRunner.setFlagValue('optchat-connect', options.connect);
   // RPC hosts have a real UI, but a dialog there can hang the host (pi-acp), so any select fails the test.
   const notes: string[] = [];
-  const uiContext: ExtensionUIContext = { ...session.extensionRunner.getUIContext(), notify: message => { notes.push(message); },
+  const statuses = new Map<string, string>();
+  const uiContext: ExtensionUIContext = { ...session.extensionRunner.getUIContext(),
+    setStatus(key, text) { if (text) statuses.set(key, text); else statuses.delete(key); },
+    notify: message => { notes.push(message); },
     select: async () => { throw new Error('a headless session must not ask for a profile'); } };
   await session.bindExtensions({ uiContext, mode, onError: error => { errors.push(error.error); } });
   const ask = async (text: string) => {
@@ -73,7 +77,7 @@ async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?:
   };
   const bindings = () => manager.getEntries().flatMap(e => e.type === 'custom' && e.customType === 'optchat.profile' ? [e.data] : []);
   const close = async () => { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); };
-  return { ask, bindings, close, errors, notes, sent, entries: () => manager.getEntries() };
+  return { ask, bindings, close, errors, notes, sent, statuses, entries: () => manager.getEntries() };
 }
 
 test('a headless run without a binding or --optchat-profile is plain Pi: it answers, and no profile is picked or created', async () => {
@@ -260,4 +264,21 @@ test('--optchat-agent refuses headless mode without opening a profile or answeri
       assert.equal(process.exitCode, 1);
     } finally { await pi.close(); process.exitCode = undefined; }
   }
+});
+
+test('RPC status keeps role metadata for ordinary hosts and only visible text for T3', async () => {
+  const ordinary = await headless('rpc', { bound: 'personal', connect: 'off' });
+  try {
+    assert.equal(ordinary.statuses.get('optchat.role'), JSON.stringify({ role: 'owner', profile: 'personal' }));
+    assert.match(ordinary.statuses.get('optchat') ?? '', /^OptChat: personal · /);
+  } finally { await ordinary.close(); }
+
+  writeFileSync(join(root, 'home', 'compactor.json'), JSON.stringify(loadConfig(profilePath('personal')).compactor));
+  const pi = await headless('rpc', { extension: t3, connect: 'off' });
+  try {
+    assert.deepEqual(pi.errors, []);
+    assert.deepEqual([...pi.statuses], [['optchat', 'OptChat · 0 messages']]);
+    await pi.ask('Hello');
+    assert.deepEqual([...pi.statuses], [['optchat', 'OptChat · 2 messages']]);
+  } finally { await pi.close(); }
 });

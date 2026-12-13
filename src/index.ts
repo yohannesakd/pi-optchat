@@ -70,7 +70,7 @@ export const version = ((): string | undefined => {
 })();
 const brand = version ? `OptChat v${version}` : 'OptChat';
 
-export default function optchat(pi: ExtensionAPI) {
+export default function optchat(pi: ExtensionAPI, { compactStatus = false } = {}) {
   let active: Active | undefined;
   let remote: Awaited<ReturnType<typeof openConnectedWindow>> | undefined;
   /** `pi -p` on a profile another Pi owns: the prompt goes to a subagent in that Pi (--optchat-connect). */
@@ -198,14 +198,21 @@ export default function optchat(pi: ExtensionAPI) {
   const status = (ctx: ExtensionContext) => {
     if (rpcWindow) return;
     const a = active;
-    if (ctx.mode === 'rpc') ctx.ui.setStatus(ROLE_STATUS, a ? JSON.stringify({ role: 'owner', profile: a.name } satisfies Role) : undefined);
+    // T3 renders every status as banner text. Clear any role left by an earlier owner.
+    const compact = compactStatus && ctx.mode === 'rpc';
+    if (ctx.mode === 'rpc') ctx.ui.setStatus(ROLE_STATUS, a && !compact ? JSON.stringify({ role: 'owner', profile: a.name } satisfies Role) : undefined);
     if (!a) { ctx.ui.setStatus('optchat', 'OptChat: choose profile'); return; }
     // A display only: a broken import journal is refused where it matters, never here.
     let note = '';
     try { note = importing ? ' · importing' : pendingImport(a.dir) ? ' · import paused: /optchat import' : ''; }
     catch { note = ' · import journal invalid'; }
     const handingOff = [...a.children.history.records.values()].filter(isHandingOff).length;
-    ctx.ui.setStatus('optchat', `OptChat: ${a.name} · ${a.memory.root.length} messages · ${a.memory.pending} pending · ${a.children.ids.length} agents${handingOff ? ` · ${handingOff} handing off` : ''}${note}`);
+    const messages = a.memory.root.length, pending = a.memory.pending, agents = a.children.ids.length;
+    const parts = [compact ? 'OptChat' : `OptChat: ${a.name}`, `${messages} ${compact && messages === 1 ? 'message' : 'messages'}`];
+    if (!compact || pending) parts.push(`${pending} pending`);
+    if (!compact || agents) parts.push(`${agents} ${compact && agents === 1 ? 'agent' : 'agents'}`);
+    if (handingOff) parts.push(`${handingOff} handing off`);
+    ctx.ui.setStatus('optchat', parts.join(' · ') + note);
   };
   // `steered` describes this process's Pi queue, so it is not journaled.
   const saveReports = () => { if (active) atomicWrite(join(active.dir, 'pending-reports.json'), JSON.stringify(reports, (key, value: unknown) => key === 'steered' ? undefined : value)); };
