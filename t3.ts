@@ -21,5 +21,5 @@ export default function t3(pi: ExtensionAPI) {
     const last = ctx.sessionManager.getEntries().findLast((e): e is CustomEntry => e.type === 'custom' && e.customType === 'optchat.profile');
     if (!last?.data || typeof last.data !== 'object' || !('name' in last.data) || last.data.name !== name) pi.appendEntry('optchat.profile',{name});
   });
-  optchat(pi, { compactStatus: true });
+  optchat(pi, { warningsOnly: true });
 }

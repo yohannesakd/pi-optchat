@@ -1,6 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createAssistantMessageEventStream, getCurrentSystemMessage, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage } from '@earendil-works/pi-ai';
@@ -266,7 +266,7 @@ test('--optchat-agent refuses headless mode without opening a profile or answeri
   }
 });
 
-test('RPC status keeps role metadata for ordinary hosts and only visible text for T3', async () => {
+test('RPC status keeps role metadata for ordinary hosts and only actionable warnings for T3', async () => {
   const ordinary = await headless('rpc', { bound: 'personal', connect: 'off' });
   try {
     assert.equal(ordinary.statuses.get('optchat.role'), JSON.stringify({ role: 'owner', profile: 'personal' }));
@@ -274,11 +274,34 @@ test('RPC status keeps role metadata for ordinary hosts and only visible text fo
   } finally { await ordinary.close(); }
 
   writeFileSync(join(root, 'home', 'compactor.json'), JSON.stringify(loadConfig(profilePath('personal')).compactor));
-  const pi = await headless('rpc', { extension: t3, connect: 'off' });
+  let journal: string | undefined;
+  const pi = await headless('rpc', { extension: t3, connect: 'off', earlier: api => {
+    api.on('session_start', (_, ctx) => {
+      ctx.ui.setStatus('watch', 'Watching files');
+      ctx.ui.setStatus('optchat.role', 'stale role');
+      ctx.ui.setStatus('optchat', 'stale count');
+    });
+    api.on('turn_end', () => {
+      if (!journal) return;
+      writeFileSync(journal, 'invalid');
+    });
+  } });
   try {
     assert.deepEqual(pi.errors, []);
-    assert.deepEqual([...pi.statuses], [['optchat', 'OptChat · 0 messages']]);
+    const healthy = [['watch', 'Watching files']];
+    assert.deepEqual([...pi.statuses], healthy);
     await pi.ask('Hello');
-    assert.deepEqual([...pi.statuses], [['optchat', 'OptChat · 2 messages']]);
+    assert.deepEqual([...pi.statuses], healthy);
+    const profile = lastProfile();
+    assert.ok(profile);
+    const imports = join(profilePath(profile), 'imports');
+    mkdirSync(imports, { recursive: true });
+    journal = join(imports, 'pending.json');
+    await pi.ask('Test warning');
+    assert.deepEqual([...pi.statuses], [...healthy, ['optchat', 'Memory import journal is invalid. Check the import before continuing.']]);
+    unlinkSync(journal);
+    journal = undefined;
+    await pi.ask('Recovered');
+    assert.deepEqual([...pi.statuses], healthy);
   } finally { await pi.close(); }
 });

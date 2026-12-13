@@ -70,7 +70,7 @@ export const version = ((): string | undefined => {
 })();
 const brand = version ? `OptChat v${version}` : 'OptChat';
 
-export default function optchat(pi: ExtensionAPI, { compactStatus = false } = {}) {
+export default function optchat(pi: ExtensionAPI, { warningsOnly = false } = {}) {
   let active: Active | undefined;
   let remote: Awaited<ReturnType<typeof openConnectedWindow>> | undefined;
   /** `pi -p` on a profile another Pi owns: the prompt goes to a subagent in that Pi (--optchat-connect). */
@@ -93,6 +93,7 @@ export default function optchat(pi: ExtensionAPI, { compactStatus = false } = {}
   /** The run was started by a custom message (`sendMessage` with `triggerTurn` while idle): its first message is that input, shown or hidden. */
   let wake = false;
   let fault: string | undefined;
+  let modelUnavailable = false;
   /** Reports not yet in memory. `count`: how many subagent reports the text joins. `batch`: held while the rest of that spawn runs, not sent yet.
    * `steered`: last sent into a running turn, where Esc or a dequeue can clear it from Pi's queue unseen. `quiet`: see ReportOptions. */
   let reports: { text: string; count?: number; quiet?: boolean; batch?: string; steered?: boolean }[] = [];
@@ -171,10 +172,14 @@ export default function optchat(pi: ExtensionAPI, { compactStatus = false } = {}
     try { applyConfig(a.dir, a.config, { main }); }
     catch (error) { ctx.ui.notify(`Could not save the main model to ${a.name}: ${errorText(error)}`, 'error'); }
   };
-  pi.on('model_select', (_event, ctx) => rememberMain(ctx));
+  pi.on('model_select', (_event, ctx) => {
+    rememberMain(ctx);
+    if (modelUnavailable && !restoring) { modelUnavailable = false; status(ctx); }
+  });
   pi.on('thinking_level_select', (_event, ctx) => rememberMain(ctx));
   const restoreMain = async (ctx: ExtensionContext, { name, config: { main } }: Active) => {
     restored = undefined;
+    modelUnavailable = false;
     if (!main) {
       // Nothing saved yet: record where Pi is, so later opens keep this model instead of following Pi's default.
       if (!pinnedModel) rememberMain(ctx);
@@ -186,6 +191,7 @@ export default function optchat(pi: ExtensionAPI, { compactStatus = false } = {}
     try {
       const current = ctx.model?.provider === main.provider && ctx.model.id === main.model;
       if (!model || !current && !await pi.setModel(model).catch(() => false)) {
+        modelUnavailable = warningsOnly;
         ctx.ui.notify(`${name}'s main model ${main.provider}/${main.model} is unavailable; keeping ${ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : 'Pi\'s default'}.`, 'warning');
         return;
       }
@@ -198,21 +204,30 @@ export default function optchat(pi: ExtensionAPI, { compactStatus = false } = {}
   const status = (ctx: ExtensionContext) => {
     if (rpcWindow) return;
     const a = active;
-    // T3 renders every status as banner text. Clear any role left by an earlier owner.
-    const compact = compactStatus && ctx.mode === 'rpc';
-    if (ctx.mode === 'rpc') ctx.ui.setStatus(ROLE_STATUS, a && !compact ? JSON.stringify({ role: 'owner', profile: a.name } satisfies Role) : undefined);
-    if (!a) { ctx.ui.setStatus('optchat', 'OptChat: choose profile'); return; }
-    // A display only: a broken import journal is refused where it matters, never here.
-    let note = '';
-    try { note = importing ? ' · importing' : pendingImport(a.dir) ? ' · import paused: /optchat import' : ''; }
-    catch { note = ' · import journal invalid'; }
+    // T3 renders every status as banner text, including RPC metadata. Clear both keys on recovery.
+    const alerts = warningsOnly && ctx.mode === 'rpc';
+    if (ctx.mode === 'rpc') ctx.ui.setStatus(ROLE_STATUS, a && !alerts ? JSON.stringify({ role: 'owner', profile: a.name } satisfies Role) : undefined);
+    if (!a) {
+      ctx.ui.setStatus('optchat', alerts ? 'Memory could not open. Check the profile and retry.' : 'OptChat: choose profile');
+      return;
+    }
+    let paused = false, invalid = false;
+    try { paused = !importing && !!pendingImport(a.dir); }
+    catch { invalid = true; }
+    if (alerts) {
+      const warnings: string[] = [];
+      if (fault || a.memory.saveError) warnings.push('Memory unavailable. Check storage before continuing.');
+      if (invalid) warnings.push('Memory import journal is invalid. Check the import before continuing.');
+      if (paused) warnings.push('Memory import paused. Resume or discard it with /optchat import.');
+      if (a.memory.lastError !== undefined) warnings.push('Memory compaction failed. Retrying. Check the compactor model.');
+      if (modelUnavailable) warnings.push('Saved model unavailable. Check the selected model.');
+      if (a.children.ids.some(id => a.children.live(id)?.info.state === 'paused')) warnings.push('A paused agent needs a message to resume.');
+      ctx.ui.setStatus('optchat', warnings.length ? warnings.join(' · ') : undefined);
+      return;
+    }
+    const note = importing ? ' · importing' : invalid ? ' · import journal invalid' : paused ? ' · import paused: /optchat import' : '';
     const handingOff = [...a.children.history.records.values()].filter(isHandingOff).length;
-    const messages = a.memory.root.length, pending = a.memory.pending, agents = a.children.ids.length;
-    const parts = [compact ? 'OptChat' : `OptChat: ${a.name}`, `${messages} ${compact && messages === 1 ? 'message' : 'messages'}`];
-    if (!compact || pending) parts.push(`${pending} pending`);
-    if (!compact || agents) parts.push(`${agents} ${compact && agents === 1 ? 'agent' : 'agents'}`);
-    if (handingOff) parts.push(`${handingOff} handing off`);
-    ctx.ui.setStatus('optchat', parts.join(' · ') + note);
+    ctx.ui.setStatus('optchat', `OptChat: ${a.name} · ${a.memory.root.length} messages · ${a.memory.pending} pending · ${a.children.ids.length} agents${handingOff ? ` · ${handingOff} handing off` : ''}${note}`);
   };
   // `steered` describes this process's Pi queue, so it is not journaled.
   const saveReports = () => { if (active) atomicWrite(join(active.dir, 'pending-reports.json'), JSON.stringify(reports, (key, value: unknown) => key === 'steered' ? undefined : value)); };
