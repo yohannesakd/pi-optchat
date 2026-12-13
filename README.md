@@ -10,22 +10,26 @@ A Pi extension that gives you one endless chat per profile, remembered through a
 - **Import**: bring in history from Claude Code (conversations and memories), Codex, Pi and [OMP](https://github.com/can1357/oh-my-pi), or ChatGPT.
 - **Connected windows**: a second Pi window on the same profile becomes a subagent you talk to directly, or opens an existing background subagent.
 
-It runs inside ordinary Pi, with no fork or separate launcher.
+## Install the T3 provider
 
-## Install
+Install Node.js 22.19 or later, npm, Git and the GitHub CLI. Sign in to GitHub with an account that can read this private repository. Run these commands on the machine that runs the T3 server.
 
 ```sh
-pi install npm:pi-optchat
-pi install npm:pi-web-access   # optional, for web search and page fetching
+gh release download --repo yohannesakd/pi-optchat --pattern 'pi-optchat-*.tgz'
+npm install --global --ignore-scripts ./pi-optchat-*.tgz
+pi-optchat --version
+pi-optchat --no-extensions
 ```
 
-Or from GitHub: `pi install git:github.com/jonaslsaa/pi-optchat`.
+In Pi, run `/login` and select OpenAI Codex. Use `/model` to choose a model available on your plan. Exit Pi. Run `command -v pi-optchat` and set the Pi executable in T3 to that absolute path. Leave the launch arguments empty. Choose a Codex model in T3 and start a thread. The T3 server must have Node.js on its PATH.
 
-Requirements: Pi 1.2 or later (tested on 1.5.2 and 1.6.0), Node.js 22.19+, and Git. Tested on macOS; the offline tests also run on Linux and Windows.
+Each Pi session gets a separate profile under `~/.optchat-t3`. To resume its memory, reopen the same thread. Healthy sessions have no OptChat banner. The launcher enables local memory search and eight-way merges. New profiles use GPT-6 Luna for subagents. The compactor defaults to GPT-6 Luna with thinking off. Both consume provider quota.
 
-Web access is not bundled. Subagents load the Pi extensions you have installed (except pi-optchat itself), so installing `pi-web-access` gives web tools to the main agent and every subagent.
+Use `pi-optchat compactor` to see the current setting. To change it, run `pi-optchat compactor provider/model effort` with a signed-in model. The change applies when a profile opens. Set `OPTCHAT_HOME` to use another memory directory. To uninstall, run `npm uninstall --global pi-optchat`. This keeps your profiles.
 
-To uninstall, run `pi remove git:github.com/jonaslsaa/pi-optchat`. Profile data is kept.
+## Install as an ordinary Pi extension
+
+For shared profiles and connected windows, clone this repository and run `pi install .` inside the checkout. This uses the ordinary Pi interface and `~/.optchat`. The public npm package belongs to the upstream project.
 
 ## Codex subscription from this checkout
 
@@ -326,7 +330,7 @@ OptChat keeps the recipe's numbers: 512-byte lines, binary merges, the 128,000 â
 ## Development
 
 ```sh
-git clone https://github.com/jonaslsaa/pi-optchat.git
+gh repo clone yohannesakd/pi-optchat
 cd pi-optchat
 npm ci --ignore-scripts
 pi install .
@@ -340,16 +344,17 @@ npm test           # offline tests, no paid model calls
 npm run test:live  # paid Anthropic calls on synthetic data in a disposable profile
 ```
 
-### Publishing to npm
+### Verify a package
 
-Pi's [package directory](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/packages.md) lists npm packages with the `pi-package` keyword, which the manifest already has. GitHub alone is not enough.
+Run these commands in a clean checkout. The smoke test uses a temporary home directory and a local model fixture. It checks that an installed Pi session can restart and send the saved conversation to the model.
 
-Publishing a GitHub release publishes to npm. The [Publish workflow](.github/workflows/publish.yml) uses npm trusted publishing, so no token or `npm login` is involved:
-
-1. Merge a PR that bumps `version` in `package.json`.
-2. `gh release create vX.Y.Z --target main --generate-notes`
-
-The workflow checks that the tag matches `package.json`, runs the type check and tests, and publishes with provenance. It skips versions already on npm. To retry a tag, run it by hand: `gh workflow run publish.yml -f tag=vX.Y.Z`.
+```sh
+npm ci --ignore-scripts
+npm pack
+prefix=$(mktemp -d)
+npm install --ignore-scripts --prefix "$prefix" ./pi-optchat-*.tgz
+npm run test:installed -- "$prefix/node_modules/.bin/pi-optchat"
+```
 
 ## Credits and license
 
