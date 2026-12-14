@@ -1,4 +1,5 @@
 // Run against the installed executable, from outside the source tree.
+import { zstdDecompressSync } from 'node:zlib';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -15,15 +16,25 @@ const options = { cwd: home, env };
 const cli = (...args) => execFileSync(bin, args, { ...options, encoding: 'utf8' }).trim();
 const requests = [];
 const server = createServer(async (req, res) => {
-  if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {
+  if (req.method !== 'POST' || !['/v1/chat/completions', '/v1/codex/responses'].includes(req.url)) {
     console.log('Non-chat request', req.method, req.url);
     res.writeHead(404).end();
     return;
   }
-  let body = '';
-  for await (const chunk of req) body += chunk;
-  requests.push(JSON.parse(body));
+  const body = Buffer.concat(await Array.fromAsync(req));
+  requests.push(JSON.parse((req.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(body) : body).toString()));
   res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+  if (req.url.endsWith('/responses')) {
+    const item = {type: 'message', id: 'msg_1', role: 'assistant', content: []};
+    const output = {...item, content: [{type: 'output_text', text: 'Recorded.', annotations: []}]};
+    for (const event of [
+      {type: 'response.created', response: {id: 'resp_1'}},
+      {type: 'response.output_item.added', output_index: 0, item},
+      {type: 'response.output_item.done', output_index: 0, item: output},
+      {type: 'response.completed', response: {id: 'resp_1', status: 'completed', output: [output]}},
+    ]) res.write('data: ' + JSON.stringify(event) + '\n\n');
+    return res.end();
+  }
   for (const [delta, finish_reason] of [[{role: 'assistant', content: 'Recorded.'}, null], [{}, 'stop']]) {
     const event = {id: 'demo', object: 'chat.completion.chunk', model: 'demo', choices: [{index: 0, delta, finish_reason}]};
     res.write('data: ' + JSON.stringify(event) + '\n\n');
@@ -31,8 +42,8 @@ const server = createServer(async (req, res) => {
   res.end('data: [DONE]\n\n');
 });
 
-async function turn(message) {
-  const child = spawn(bin, ['--mode', 'rpc', '--session', join(home, 'session.jsonl'), '--model', 'fixture/demo'], options);
+async function turn(message, model = 'fixture/demo') {
+  const child = spawn(bin, ['--mode', 'rpc', '--session', join(home, 'session.jsonl'), '--model', model], options);
   const closed = once(child, 'close');
   child.stderr.pipe(process.stderr);
   child.stdin.write(JSON.stringify({ type: 'prompt', message }) + '\n');
@@ -40,6 +51,7 @@ async function turn(message) {
   try {
     for await (const line of createInterface({ input: child.stdout })) {
       const event = JSON.parse(line);
+      if (event.type === 'message_end' && event.message.stopReason === 'error') assert.fail(event.message.errorMessage);
       if (event.type === 'response') assert.equal(event.success, true, event.error);
       if (event.method === 'setStatus') assert.ok(!event.statusText, event.statusText);
       if (event.type === 'extension_error') assert.fail(event.error);
@@ -71,6 +83,21 @@ try {
   assert.equal(records.length, 4);
   assert.equal(JSON.parse(readFileSync(join(profile,'config.json'))).treeArity, 8);
   console.log('Installed RPC restart passed. One profile, four records, prior evidence in the second request.');
+  const claim = {'https://api.openai.com/auth': {chatgpt_account_id: 'fixture'}};
+  const codex = {...fixture, api: 'openai-codex-responses', apiKey: 'fixture.' + Buffer.from(JSON.stringify(claim)).toString('base64url') + '.fixture'};
+  writeFileSync(join(dir, 'models.json'), JSON.stringify({providers: {fixture, codex}}));
+  await turn('Remember the label peach.', 'codex/demo');
+  const first = requests.at(-1);
+  assert.ok(first.input?.length && first.prompt_cache_key);
+  await turn('What comes next?', 'codex/demo');
+  const second = requests.at(-1);
+  assert.equal(second.prompt_cache_key, first.prompt_cache_key);
+  assert.ok(JSON.stringify(second.tools) === JSON.stringify(first.tools), 'Codex tools changed');
+  assert.ok(JSON.stringify(second.input.slice(0, first.input.length)) === JSON.stringify(first.input), 'Codex restart changed the prefix');
+  assert.match(JSON.stringify(second.input.slice(first.input.length)), /What comes next/);
+  assert.match(JSON.stringify(second.input.slice(first.input.length)), /Recorded\./);
+  assert.equal(requests.length, 4);
+  console.log('Codex restart preserved the cache key, tools and all', JSON.stringify(first.input).length, 'input characters.');
 } finally {
   server.close();
   rmSync(home, {recursive: true, force: true});

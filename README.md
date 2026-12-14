@@ -12,7 +12,7 @@ A Pi extension that gives you one endless chat per profile, remembered through a
 
 ## Install the T3 provider
 
-Install Node.js 22.19 or later, npm, Git and the GitHub CLI. Sign in to GitHub with an account that can read this private repository. Run these commands on the machine that runs the T3 server.
+Install Node.js 22.19 or later, npm, Git and the GitHub CLI. Run these commands on the machine that runs the T3 server.
 
 ```sh
 gh release download --repo yohannesakd/pi-optchat --pattern 'pi-optchat-*.tgz'
@@ -62,6 +62,13 @@ The next question can include new evidence after that prefix. For questions abou
 The live history must fit in the 128 KB view plus the previous-exchange allowance (up to 16 KB).
 A new branch or session, an interruption, images, steering, failed tools or a context refresh cause Pi to rebuild from memory.
 The saved tree stays unchanged. Provider cache reuse can vary even when the prefix matches.
+
+With **Previous exchange** on, OptChat saves one local Codex request prefix per profile for restarts.
+It can include conversation text, retrieved passages and tool results.
+T3 stores it in `~/.optchat-t3/cache/<profile>.json`. Ordinary Pi uses `~/.optchat/cache/`. If you set `OPTCHAT_HOME`, use its `cache/` directory.
+You can delete this file without losing memory. Turn off **Previous exchange** to stop saving and reusing prefixes.
+On restart, OptChat checks the session, branch, memory logs, model settings, instructions and tools before reuse.
+It sends no keepalive requests. The provider can evict cached tokens while Pi is idle.
 
 ### Watch a memory test
 

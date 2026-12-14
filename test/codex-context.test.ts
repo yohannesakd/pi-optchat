@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
@@ -71,4 +74,45 @@ test('Codex falls back on images, steering, incomplete pairs, failed tools, inte
   interrupted.request(fresh, next, '', 1000);
   interrupted.start(position);
   assert.deepEqual(interrupted.request(fresh, next, '', 1000), fresh);
+});
+
+test('restart accepts only the completed branch with unchanged logs, instructions and tools', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'prefix-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const file = join(directory, 'cache.json');
+  mkdirSync(join(directory, 'main'));
+  const disk = { directory, file, allowance: 1000 };
+  const tools = ['zoom', 'date'].map(name => ({ name, description: name, parameters: {} }));
+  const head = { role: 'system' as const, content: 'system', toolsAdded: tools, timestamp: 1 };
+  const cache = new CodexContext();
+  cache.start({ ...position, disk });
+  const first = cache.request(buildContext([head], run, 'old', 'system'), [head, ...run], '', 1000);
+  const digest = cache.finish({ ...position, disk }, [head, ...run, answer]);
+  assert.ok(digest);
+  if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
+
+  const resume = (change = {}, system = head) => {
+    const restored = new CodexContext();
+    restored.start({ ...position, memory: {}, disk: { ...disk, digest }, ...change });
+    return restored.request(buildContext([system], next, 'fresh', 'system'), next, '', 1000);
+  };
+  const resumed = resume({}, { ...head, timestamp: 2, toolsAdded: [...tools].reverse() });
+  // Local tool details are undefined and disappear on the wire.
+  assert.equal(JSON.stringify(resumed.slice(1, first.length)), JSON.stringify(first.slice(1)));
+  assert.deepEqual(resumed[0], { ...head, timestamp: 2, toolsAdded: [...tools].reverse() });
+  assert.deepEqual(resumed.at(-2), answer);
+  assert.deepEqual(resumed.at(-1), next[0]);
+  const rebuilt = (messages: AgentMessage[]) => assert.deepEqual(messages.slice(1), fresh.slice(1));
+  for (const change of [{ session: 'other' }, { leaf: 'other' }, { count: 5 }, { settings: 'other' }, { disk }])
+    rebuilt(resume(change));
+  rebuilt(resume({}, { ...head, content: 'new instructions' }));
+  rebuilt(resume({}, { ...head, toolsAdded: [{ ...tools[0], description: 'changed' }, tools[1]] }));
+  const log = join(directory, 'main', 'today.jsonl');
+  writeFileSync(log, 'edited');
+  rebuilt(resume());
+  rmSync(log);
+  writeFileSync(file, '{"body":[{"role":"user","content":"unexpected"}]}');
+  rebuilt(resume());
+  rmSync(file);
+  rebuilt(resume());
 });

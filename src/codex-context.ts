@@ -1,6 +1,9 @@
+import { createHash } from 'node:crypto';
+import { readFileSync, statSync } from 'node:fs';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { VIEW } from './core/memory.ts';
 import { withView } from './core/messages.ts';
+import { atomicWrite, logIdentity } from './store.ts';
 
 interface Position {
   memory: object;
@@ -8,6 +11,7 @@ interface Position {
   session: string;
   leaf: string | null;
   settings: string;
+  disk?: { file: string; allowance: number; directory: string; digest?: string };
 }
 
 type Snapshot = { body: AgentMessage[]; position: Position };
@@ -35,14 +39,29 @@ function replayable(run: AgentMessage[]) {
   return !pending.size;
 }
 
-/** One in-process prefix per Pi window. The durable log never contains injected passages. */
+const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+
+// The trusted Pi run marker holds only this digest. Never parse a cache file before it matches.
+function digest({ disk, leaf, session, count, settings }: Position, body: string) {
+  if (!disk || !leaf) return;
+  return hash(JSON.stringify([1, disk.directory, logIdentity(disk.directory), leaf, session, count, settings, body]));
+}
+
+export function byName(a: { name: string }, b: { name: string }) {
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+}
+
+/** One bounded prefix per profile, outside its checkpoint history. */
 export class CodexContext {
   private completed?: Snapshot;
   private prefix?: AgentMessage[];
   private sent?: { body: AgentMessage[]; length: number };
   private settings?: string;
+  private expectedPrompt?: string;
+  private prompt?: string;
 
   reset() {
+    this.expectedPrompt = this.prompt = undefined;
     this.completed = this.prefix = this.sent = this.settings = undefined;
   }
 
@@ -55,14 +74,35 @@ export class CodexContext {
     if (includePrevious && old && old.leaf && old.leaf === position.leaf && old.session === position.session &&
         old.memory === position.memory && old.count === position.count && old.settings === position.settings)
       this.prefix = last.body;
+    else if (!old && includePrevious && position.disk?.digest) {
+      // Check the logs now, before context assembly appends the new user message.
+      const { file, allowance } = position.disk;
+      try {
+        if (statSync(file).size > VIEW + allowance) return;
+        const text = readFileSync(file, 'utf8');
+        if (digest(position, text) !== position.disk.digest) return;
+        const saved = JSON.parse(text);
+        this.prefix = saved.body;
+        this.expectedPrompt = saved.prompt;
+      } catch { /* Missing or unreadable cache: use the current view. */ }
+    }
   }
 
   request(canonical: AgentMessage[], run: AgentMessage[], passage: string, allowance: number) {
+    // Pi emits system patches in the first run and after tool changes. The current head already includes them.
+    const length = run.length;
+    run = run.filter(m => m.role !== 'system');
     if (!this.settings || !replayable(run)) {
       this.reset();
       return canonical;
     }
-    const [head, ...fresh] = canonical;
+    const [current, ...fresh] = canonical;
+    let head = current;
+    if (head.role === 'system') {
+      if (head.toolsAdded) head = { ...head, toolsAdded: [...head.toolsAdded].sort(byName) };
+      this.prompt = hash(JSON.stringify([head.content, head.sections, head.toolsAdded]));
+    }
+    if (this.expectedPrompt && this.prompt !== this.expectedPrompt) this.prefix = undefined;
     let body = fresh;
     if (this.prefix) {
       const next = [...this.prefix, ...(passage ? withView(run, passage) : run)];
@@ -71,12 +111,12 @@ export class CodexContext {
       if (bytes <= VIEW + allowance) body = next;
       else this.prefix = undefined;
     }
-    this.sent = { body, length: run.length };
+    this.sent = { body, length };
     return [head, ...body];
   }
 
   finish(position: Position | undefined, run: AgentMessage[]) {
-    const { sent, settings } = this;
+    const { sent, settings, prompt } = this;
     this.reset();
     const answer = run.at(-1);
     if (!position || position.settings !== settings || !sent || run.length !== sent.length + 1 ||
@@ -84,5 +124,13 @@ export class CodexContext {
         answer.content.some(b => b.type === 'toolCall') || !answer.content.some(b => b.type === 'text' && b.text.trim())) return;
     const body = sent.body.map(m => m.role === 'toolResult' ? { ...m, details: undefined } : m);
     this.completed = { body: [...body, answer], position };
+    if (!position.disk || !prompt) return;
+    try {
+      const text = JSON.stringify({ prompt, body: this.completed.body });
+      if (Buffer.byteLength(text) > VIEW + position.disk.allowance) return;
+      const key = digest(position, text);
+      if (key) atomicWrite(position.disk.file, text);
+      return key;
+    } catch { /* The session remains usable without a restart cache. */ }
   }
 }

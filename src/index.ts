@@ -4,14 +4,14 @@ import { join } from 'node:path';
 import { hostname } from 'node:os';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
-import { parseArgs, parseSessionEntries, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext, type CustomEntry, type FileEntry, type SessionStartEvent } from '@earendil-works/pi-coding-agent';
+import { parseArgs, parseSessionEntries, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext, type CustomEntry, type FileEntry, type SessionEntry, type SessionStartEvent } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { CodexContext } from './codex-context.ts';
+import { byName, CodexContext } from './codex-context.ts';
 import { Memory } from './memory.ts';
 import { atomicWrite, storeFor } from './store.ts';
 import { createCompressor } from './compactor.ts';
 import { createGeminiEmbedder, fileVectorCache } from './embeddings.ts';
-import { applyConfig, createProfile, describeOwner, holdProfile, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profilePath, readInstructions, type ModelChoice, rememberProfile, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
+import { applyConfig, createProfile, dataHome, describeOwner, holdProfile, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profilePath, readInstructions, type ModelChoice, rememberProfile, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
 import { allowSearch, CODEX_SEARCH_DOC, CODEX_VIEW_DOC, CONTINUITY, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './core/prompts.ts';
 import { MASTER, modelsHint } from './prompts.ts';
 import { cachePayloadFor, record } from './core/cache.ts';
@@ -157,11 +157,18 @@ export default function optchat(pi: ExtensionAPI, { warningsOnly = false } = {})
   let restoring = false, restored: ModelChoice | undefined;
   const sameChoice = (a: ModelChoice | undefined, b: ModelChoice) => a?.provider === b.provider && a.model === b.model && a.thinking === b.thinking;
   const mainChoice = ({ model }: ExtensionContext): ModelChoice | undefined => model && { provider: model.provider, model: model.id, thinking: pi.getThinkingLevel() };
-  function position(ctx: ExtensionContext) {
+  function position(ctx: ExtensionContext, branch?: readonly SessionEntry[]) {
     if (!active || fault || stopping || ctx.model?.api !== 'openai-codex-responses' || !active.config.previousExchange) return;
     const { memory, config } = active;
-    return { memory, count: memory.root.length, session: ctx.sessionManager.getSessionId(), leaf: ctx.sessionManager.getLeafId(),
-      settings: JSON.stringify([mainChoice(ctx), config.memorySearch, config.previousExchangeKB]) };
+    // A resumed host can re-announce the same model and title after the run marker.
+    const last = branch?.findLast(e => e.type !== 'session_info' && e.type !== 'model_change' && e.type !== 'thinking_level_change');
+    const end = last?.type === 'custom' && last.customType === RUN_BOUNDARY && record(last.data) && last.data.state === 'end' ? last : undefined;
+    const digest = record(end?.data) && typeof end.data.prefix === 'string' ? end.data.prefix : undefined;
+    return { memory, count: memory.root.length, session: ctx.sessionManager.getSessionId(),
+      leaf: branch ? end?.parentId ?? null : ctx.sessionManager.getLeafId(),
+      disk: ctx.sessionManager.getSessionFile() ? { file: join(dataHome(), 'cache', active.name + '.json'),
+        directory: memory.directory, digest, allowance: Math.min(PREVIOUS_EXCHANGE, config.previousExchangeKB * 1000) } : undefined,
+      settings: JSON.stringify([mainChoice(ctx), ctx.model.baseUrl, config.memorySearch, config.previousExchangeKB]) };
   }
   const rememberMain = (ctx: ExtensionContext) => {
     // Read Pi's state, not the event: a model switch reports its thinking level before the model, and a late handler sees where both ended up.
@@ -548,13 +555,15 @@ export default function optchat(pi: ExtensionAPI, { warningsOnly = false } = {})
     if (!active) return; // Plain Pi run: leave Pi's own prompt untouched.
     const a = active;
     flush(); run = []; logged = 0; keep = 0; view = undefined; searchCutoff = undefined; runStarted = true; wake = event.messageType === 'custom';
-    previous = a.config.previousExchange ? previousExchange(ctx.sessionManager.getBranch(), a.config.previousExchangeKB * 1000) : [];
-    continuation.start(event.messageType === 'user' ? position(ctx) : undefined, previous.length > 0);
+    const branch = a.config.previousExchange ? ctx.sessionManager.getBranch() : [];
+    previous = a.config.previousExchange ? previousExchange(branch, a.config.previousExchangeKB * 1000) : [];
+    continuation.start(event.messageType === 'user' ? position(ctx, branch) : undefined, previous.length > 0);
     pi.appendEntry(RUN_BOUNDARY, { state: 'start' });
     // Pi's own prompt sections (AGENTS.md files, skills, cwd) stay; the profile's instructions go last.
     syncSearch(a.config);
     const codex = ctx.model?.api === 'openai-codex-responses';
     userPrompt = codex && a.config.memorySearch && event.messageType === 'user' ? event.prompt : '';
+    if (codex) event.systemPromptOptions.skills = [...event.systemPromptOptions.skills].sort(byName);
     const layout = codex ? CODEX_VIEW_DOC : VIEW_DOC;
     const search = codex ? CODEX_SEARCH_DOC : SEARCH_DOC;
     event.systemPromptOptions.customPrompt = allowSearch(`${MASTER}\n\n${modelsHint(a.config.subagent)}\n\n${layout}${a.config.previousExchange ? CONTINUITY : ''}${a.config.memorySearch ? search : ''}`, a.config.memorySearch);
@@ -684,8 +693,8 @@ export default function optchat(pi: ExtensionAPI, { warningsOnly = false } = {})
     // A report steered into this run that never reached it (Esc or a dequeue cleared Pi's queue) is sent again, now as its own turn.
     if (active && !fault && !stopping) for (const r of reports) if (r.steered && !r.batch) sendReport(r);
     if (runStarted) {
-      pi.appendEntry(RUN_BOUNDARY, { state: 'end' });
-      continuation.finish(ctx.signal?.aborted ? undefined : position(ctx), run);
+      const prefix = continuation.finish(ctx.signal?.aborted ? undefined : position(ctx), run);
+      pi.appendEntry(RUN_BOUNDARY, { state: 'end', ...(prefix && { prefix }) });
     }
     searchCutoff = undefined;
     runStarted = false; status(ctx);
