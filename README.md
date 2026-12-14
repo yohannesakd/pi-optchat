@@ -65,7 +65,7 @@ The saved tree stays unchanged. Provider cache reuse can vary even when the pref
 
 With **Previous exchange** on, OptChat saves one local Codex request prefix per profile for restarts.
 It can include conversation text, retrieved passages and tool results.
-T3 stores it in `~/.optchat-t3/cache/<profile>.json`. Ordinary Pi uses `~/.optchat/cache/`. If you set `OPTCHAT_HOME`, use its `cache/` directory.
+OptChat keeps the file inside the profile at `.optchat-cache/codex.json`. Git checkpoints exclude the cache directory.
 You can delete this file without losing memory. Turn off **Previous exchange** to stop saving and reusing prefixes.
 On restart, OptChat checks the session, branch, memory logs, model settings, instructions and tools before reuse.
 It sends no keepalive requests. The provider can evict cached tokens while Pi is idle.
@@ -280,10 +280,12 @@ Profile data lives in `~/.optchat/profiles/<name>/` (override the root with `OPT
 | `runs/` | Subagent sessions and run metadata |
 | `usage.jsonl` | Usage ledger |
 | `limits.json` | How much of a subscription's limits is used, as the provider last said (not in Git) |
+| `.optchat-cache/` | Local Codex restart data, excluded from Git checkpoints |
 | `memory.html` | Snapshot from `/optchat browse` |
 
 - Each profile folder is a local Git repository, committed after each turn. It has no remote, so it is not a backup: copy the folder while Pi is closed.
-- To delete a profile, delete its folder. Your original Pi sessions are kept in Pi's normal session directory.
+- To delete a profile, close Pi and delete the entire profile folder, including hidden files. Pi keeps its original sessions separately.
+- **Upgrading from t3.2** — OptChat moves the old cache into the profile when you open it. For unopened or previously deleted profiles, also remove `cache/<profile>.json` and any `cache/<profile>.json.<pid>.tmp` files from the data directory. Check there too if migration reports an error. The data directory is `~/.optchat-t3` for T3, `~/.optchat` for ordinary Pi, or your `OPTCHAT_HOME` override.
 
 Git checkpoints and the pluggable `Store` seam (for memory on another machine): [docs/storage.md](docs/storage.md).
 

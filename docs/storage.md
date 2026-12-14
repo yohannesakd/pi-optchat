@@ -4,7 +4,7 @@ Profile data lives in `~/.optchat/profiles/<name>/` (override the root with `OPT
 
 ## Git checkpoints
 
-Each profile folder is a local Git repository, committed after each turn (memory and config; not runs, HTML, or usage). It has no remote, so it is not a backup. To back up, copy the folder while Pi is closed.
+OptChat commits memory and configuration to a local Git repository in each profile after each turn. Checkpoints exclude the Codex restart cache. The default ignore rules also exclude runs, HTML and usage. It has no remote, so it is not a backup. To back up, copy the folder while Pi is closed.
 
 ## Import generations
 

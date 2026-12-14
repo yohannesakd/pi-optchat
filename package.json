@@ -1,6 +1,6 @@
 {
   "name": "pi-optchat",
-  "version": "0.12.12-t3.2",
+  "version": "0.12.12-t3.3",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",

@@ -3,10 +3,10 @@ import { zstdDecompressSync } from 'node:zlib';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, renameSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const bin = resolve(process.argv[2]);
@@ -89,6 +89,15 @@ try {
   await turn('Remember the label peach.', 'codex/demo');
   const first = requests.at(-1);
   assert.ok(first.input?.length && first.prompt_cache_key);
+  const cache = join(profile, '.optchat-cache', 'codex.json');
+  const legacyDir = join(home, '.optchat-t3', 'cache');
+  const legacy = join(legacyDir, basename(profile) + '.json');
+  // Simulate an upgrade from t3.2 before resuming the same Pi session.
+  mkdirSync(legacyDir, { recursive: true });
+  assert.match(readFileSync(cache, 'utf8'), /peach/);
+  assert.equal(existsSync(legacy), false);
+  renameSync(cache, legacy);
+  assert.match(readFileSync(legacy, 'utf8'), /peach/);
   await turn('What comes next?', 'codex/demo');
   const second = requests.at(-1);
   assert.equal(second.prompt_cache_key, first.prompt_cache_key);
@@ -98,6 +107,15 @@ try {
   assert.match(JSON.stringify(second.input.slice(first.input.length)), /Recorded\./);
   assert.equal(requests.length, 4);
   console.log('Codex restart preserved the cache key, tools and all', JSON.stringify(first.input).length, 'input characters.');
+  assert.match(readFileSync(cache, 'utf8'), /What comes next/);
+  execFileSync('git', ['-C', profile, 'diff', '--exit-code', 'HEAD', '--', 'main']);
+  const history = execFileSync('git', ['-C', profile, 'log', '--all', '--format=', '--name-only'], { encoding: 'utf8' });
+  assert.match(history, /main\//);
+  assert.doesNotMatch(history, /\.optchat-cache/);
+  rmSync(profile, { recursive: true });
+  assert.equal(existsSync(legacy), false, 'profile deletion left the old Codex cache behind');
+  assert.equal(existsSync(cache), false);
+  console.log('Profile deletion removed the restart cache. No checkpoint included it.');
 } finally {
   server.close();
   rmSync(home, {recursive: true, force: true});

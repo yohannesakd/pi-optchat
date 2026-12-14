@@ -11,7 +11,7 @@ import { Memory } from './memory.ts';
 import { atomicWrite, storeFor } from './store.ts';
 import { createCompressor } from './compactor.ts';
 import { createGeminiEmbedder, fileVectorCache } from './embeddings.ts';
-import { applyConfig, createProfile, dataHome, describeOwner, holdProfile, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profilePath, readInstructions, type ModelChoice, rememberProfile, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
+import { applyConfig, createProfile, describeOwner, holdProfile, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profilePath, readInstructions, type ModelChoice, rememberProfile, restartCache, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
 import { allowSearch, CODEX_SEARCH_DOC, CODEX_VIEW_DOC, CONTINUITY, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './core/prompts.ts';
 import { MASTER, modelsHint } from './prompts.ts';
 import { cachePayloadFor, record } from './core/cache.ts';
@@ -59,7 +59,7 @@ async function printReply(text: string) {
     catch (error) { if (!record(error) || error.code !== 'EAGAIN') throw error; await new Promise(resolve => setTimeout(resolve, 10)); }
   }
 }
-interface Active { name: string; session: string; dir: string; config: ProfileConfig; memory: Memory; inbox: Inbox; children: Children; usage: UsageLedger; unlock: () => Promise<void> }
+interface Active { cacheFile?: string; name: string; session: string; dir: string; config: ProfileConfig; memory: Memory; inbox: Inbox; children: Children; usage: UsageLedger; unlock: () => Promise<void> }
 
 /** OptChat's own version, read from the package.json beside src/ (in the checkout and the npm package alike); none if unreadable. */
 export const version = ((): string | undefined => {
@@ -166,7 +166,7 @@ export default function optchat(pi: ExtensionAPI, { warningsOnly = false } = {})
     const digest = record(end?.data) && typeof end.data.prefix === 'string' ? end.data.prefix : undefined;
     return { memory, count: memory.root.length, session: ctx.sessionManager.getSessionId(),
       leaf: branch ? end?.parentId ?? null : ctx.sessionManager.getLeafId(),
-      disk: ctx.sessionManager.getSessionFile() ? { file: join(dataHome(), 'cache', active.name + '.json'),
+      disk: active.cacheFile && ctx.sessionManager.getSessionFile() ? { file: active.cacheFile,
         directory: memory.directory, digest, allowance: Math.min(PREVIOUS_EXCHANGE, config.previousExchangeKB * 1000) } : undefined,
       settings: JSON.stringify([mainChoice(ctx), ctx.model.baseUrl, config.memorySearch, config.previousExchangeKB]) };
   }
@@ -367,7 +367,8 @@ export default function optchat(pi: ExtensionAPI, { warningsOnly = false } = {})
         .filter(r => !loggedReports.has(reportReceipt(r.text)));
       atomicWrite(pending, JSON.stringify(reports));
       rememberProfile(name);
-      active = { name, session: sessionId, dir, config, memory, inbox, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
+      const cacheFile = restartCache(dir, name, warning => ctx.ui.notify(warning, 'warning'));
+      active = { cacheFile, name, session: sessionId, dir, config, memory, inbox, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
       await restoreMain(ctx, active);
       if (ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
       // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.

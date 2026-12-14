@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -28,6 +28,30 @@ export function profilePath(name: string, home = dataHome()) {
   if (!PROFILE_NAME.test(name)) throw new Error('Profile names: 1–64 lowercase letters, digits, hyphens, or underscores.');
   return join(home, 'profiles', name);
 }
+export const PROFILE_CACHE = '.optchat-cache';
+
+/** Called under the profile lock, including when Codex or previous exchange is disabled. */
+export function restartCache(dir: string, name: string, warn: (message: string) => void) {
+  const folder = join(dir, PROFILE_CACHE);
+  const file = join(folder, 'codex.json');
+  const legacy = join(dataHome(), 'cache', name + '.json');
+  try {
+    const current = lstatSync(folder, { throwIfNoEntry: false });
+    if (current && !current.isDirectory()) throw new Error(`Expected a directory at ${folder}`);
+    if (lstatSync(legacy, { throwIfNoEntry: false })?.isFile()) {
+      if (existsSync(file)) unlinkSync(legacy);
+      else {
+        mkdirSync(folder, { recursive: true, mode: 0o700 });
+        renameSync(legacy, file);
+      }
+    }
+    return file;
+  } catch (error) {
+    warn(`Codex restart cache unavailable. Check ${legacy} before deleting the profile. ${error}`);
+    return undefined;
+  }
+}
+
 export function listProfiles(home = dataHome()) {
   const root = join(home, 'profiles');
   return existsSync(root) ? readdirSync(root, { withFileTypes: true }).filter(f => f.isDirectory() && PROFILE_NAME.test(f.name)).map(f => f.name).sort() : [];

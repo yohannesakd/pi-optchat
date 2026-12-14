@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { PROFILE_CACHE } from './profiles.ts';
 import { atomicWrite } from './store.ts';
 const exec = promisify(execFile);
 // Each checkpoint stores the whole day log again as a loose object. Git's own auto gc counts loose objects, not bytes, and waits for about 6,700 of them (some 1,000 checkpoints), so the checkpoint packs them itself once they pass this size.
@@ -11,8 +12,7 @@ const LOOSE_LIMIT_KIB = 16_384;
 // killed Pi left running (a big `git add` or gc), so that checkpoint is skipped and the next one, after the next turn, looks again.
 const STALE_LOCK_MS = 10 * 60_000;
 const LOCKS = ['index.lock', 'HEAD.lock', 'refs/heads/main.lock'];
-// The subscription's limits as last counted (limits.ts): a new one with nearly every answer, and nothing to keep.
-const LOCAL = '/limits.json';
+const LOCAL = ['/limits.json', `/${PROFILE_CACHE}/`];
 
 export async function checkpoint(directory: string) {
   const git = (args: string[]) => exec('git', ['-C', directory, ...args], { maxBuffer: 1_000_000 });
@@ -20,7 +20,9 @@ export async function checkpoint(directory: string) {
   if (!existsSync(join(directory, '.gitignore'))) atomicWrite(join(directory, '.gitignore'), '/runs/\n/memory.html\n/usage.jsonl\n*.tmp\n');
   // What is no memory and came after the ignore file, which is written once and may be the user's by now, is left out through git's own list.
   const exclude = join(directory, '.git', 'info', 'exclude'), excluded = existsSync(exclude) ? readFileSync(exclude, 'utf8') : '';
-  if (!excluded.split('\n').includes(LOCAL)) atomicWrite(exclude, `${excluded}${excluded && !excluded.endsWith('\n') ? '\n' : ''}${LOCAL}\n`);
+  const existing = new Set(excluded.split('\n'));
+  const missing = LOCAL.filter(pattern => !existing.has(pattern));
+  if (missing.length) atomicWrite(exclude, `${excluded}${excluded && !excluded.endsWith('\n') ? '\n' : ''}${missing.join('\n')}\n`);
   const locks = LOCKS.flatMap(name => {
     const path = join(directory, '.git', name), stat = statSync(path, { throwIfNoEntry: false });
     return stat ? [{ path, age: Date.now() - stat.mtimeMs }] : [];
@@ -28,7 +30,9 @@ export async function checkpoint(directory: string) {
   if (locks.some(lock => lock.age < STALE_LOCK_MS)) return;
   // A lock that cannot go (Windows EBUSY) makes git fail below, and the next turn tries again.
   for (const { path } of locks) try { rmSync(path, { force: true }); } catch { /* next turn retries */ }
-  await git(['add', '-A', '--', '.']);
+  // A user .gitignore can override info/exclude. Never stage prefixes or partial writes.
+  // A literal excluded directory makes git add fail when Git already ignores it.
+  await git(['add', '-A', '--', '.', `:(exclude,glob)**/${PROFILE_CACHE}/**`]);
   const status = await git(['diff', '--cached', '--name-only']);
   if (!status.stdout.trim()) return;
   await git(['-c', 'user.name=OptChat', '-c', 'user.email=optchat@localhost', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'Save OptChat memory']);

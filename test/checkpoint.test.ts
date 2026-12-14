@@ -29,6 +29,21 @@ test('a checkpoint writes the ignore file whenever it is missing, and never repl
   } finally { removeDir(dir); }
 });
 
+test('checkpoints exclude restart data even if profile rules include it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-checkpoint-'));
+  try {
+    const cache = join(dir, '.optchat-cache');
+    mkdirSync(cache);
+    writeFileSync(join(cache, 'codex.json'), 'private');
+    writeFileSync(join(cache, 'codex.json.1.tmp'), 'partial');
+    await checkpoint(dir);
+    execFileSync('git', ['-C', dir, 'check-ignore', '-q', '.optchat-cache/codex.json']);
+    writeFileSync(join(dir, '.gitignore'), '!/.optchat-cache/\n!/.optchat-cache/**\n');
+    await checkpoint(dir);
+    assert.deepEqual(tracked(dir), ['.gitignore']);
+  } finally { removeDir(dir); }
+});
+
 test('a day of checkpoints keeps .git near the size of the log, not one copy of it per turn', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-checkpoint-'));
   try {
